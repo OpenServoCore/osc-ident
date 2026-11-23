@@ -1,10 +1,16 @@
 //! osc-ident: a servo's constant set, and the safe path that puts a set on
 //! a servo. `rules` touches no servo; `check` and `plan` only read;
 //! `install`, `save` and `restore` write with torque off and never drive
-//! the motor; `step` runs one measurement step into a run folder.
+//! the motor; `step` runs one measurement step into a run folder; `gather`
+//! turns a run folder into inputs; `tune` settles the speed gain on the
+//! servo with the closed-loop check; `run` does the steps, the gather and
+//! the tune in one.
 
 mod files;
+mod gather;
+mod run;
 mod steps;
+mod tune;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -104,12 +110,117 @@ enum Cmd {
         #[command(subcommand)]
         step: StepName,
     },
+    /// A run folder's step results to an inputs folder for `rules` and `tune`. Touches no servo.
+    Gather {
+        /// The run folder: `<out>/<servo uid>/<UTC time>/` of a `step stops` run.
+        #[arg(long)]
+        run: PathBuf,
+        /// The servo's nameplate file.
+        #[arg(long)]
+        nameplate: PathBuf,
+        /// The user's thermal values, copied into the inputs folder.
+        #[arg(long)]
+        thermal: Option<PathBuf>,
+        /// The policy file: this tool has no built-in one.
+        #[arg(long)]
+        policy: PathBuf,
+        /// The inputs folder to write, new.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Settle the speed gain: the rules at a gain, the set installed volatile, the closed-loop
+    /// check; each try lower until the check accepts. Drives the motor under its own loops; never saves.
+    Tune {
+        /// The inputs folder, as `rules` reads it.
+        #[arg(long)]
+        inputs: PathBuf,
+        /// The run folder to write, new.
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = osc_measure::tune::TRIES)]
+        tries: u32,
+        /// The protection fields the tune's sets may move to protect less than the servo holds.
+        #[arg(long, num_args = 1..)]
+        loosen: Vec<String>,
+    },
+    /// The whole identification: the steps through the spins into a run folder, then, every step
+    /// accepted, the gather into its `inputs/` and the tune into its `tune/`. Never saves.
+    Run {
+        /// The servo's nameplate file.
+        #[arg(long)]
+        nameplate: PathBuf,
+        /// The user's thermal values.
+        #[arg(long)]
+        thermal: PathBuf,
+        /// The policy file.
+        #[arg(long)]
+        policy: PathBuf,
+        /// Where the run folder `<servo uid>/<UTC time>/` goes.
+        #[arg(long)]
+        out: PathBuf,
+        /// The protection fields the tune's sets may move to protect less than the servo holds.
+        #[arg(long, num_args = 1..)]
+        loosen: Vec<String>,
+        #[arg(long, default_value_t = osc_measure::tune::TRIES)]
+        tries: u32,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 enum StepName {
     /// Step 1, rest and board check: nothing drives.
     Rest {
+        #[command(flatten)]
+        i: StepArgs,
+        #[arg(long, default_value = "osc-ident-runs")]
+        out: PathBuf,
+    },
+    /// Step 2, the first probe and polarity on a free shaft: the rest step
+    /// first, then shunt bursts, then open-loop pulses. Drives the motor;
+    /// metal gears only, for now.
+    Probe {
+        #[command(flatten)]
+        i: StepArgs,
+        #[arg(long, default_value = "osc-ident-runs")]
+        out: PathBuf,
+    },
+    /// Step 3, the stops and the seated R and L: the rest step and the
+    /// probe first, then two seats at each stop, shunt bursts at
+    /// each, and the shaft left near mid travel. Presses the end stops;
+    /// metal gears only, for now.
+    Stops {
+        #[command(flatten)]
+        i: StepArgs,
+        #[arg(long, default_value = "osc-ident-runs")]
+        out: PathBuf,
+    },
+    /// Step 4, the window term: rest, the probe and the stops first, then
+    /// 24 open-loop onsets from rest near mid travel (48 when the two
+    /// directions differ), fitted after the way out. Drives the motor;
+    /// metal gears only, for now.
+    Window {
+        #[command(flatten)]
+        i: StepArgs,
+        #[arg(long, default_value = "osc-ident-runs")]
+        out: PathBuf,
+    },
+    /// Step 5, free spins and their coasts: rest, the probe, the stops
+    /// and the window term first, then a pilot spin and twelve spins
+    /// between the stops at 25, 50 and 75 % of the stated voltage, each
+    /// from rest at a guard and cut short of the far one, for Ke, J and the
+    /// open-loop friction line; the shaft left at mid travel. Drives the motor fast between
+    /// its stops; metal gears only, for now.
+    Spins {
+        #[command(flatten)]
+        i: StepArgs,
+        #[arg(long, default_value = "osc-ident-runs")]
+        out: PathBuf,
+    },
+    /// The closed-loop check of the installed, stamped set: the position
+    /// loop turned on, small steps, then moves of 1, 10 and 33 % of the
+    /// travel scored. Drives the motor under its own loops; changes no
+    /// constant.
+    Verify {
         #[command(flatten)]
         i: StepArgs,
         #[arg(long, default_value = "osc-ident-runs")]
@@ -323,7 +434,13 @@ async fn write_verb<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor, cmd: &Cm
             let origin = json!({"from": "a record restored", "file": from.display().to_string(), "sha1": set::file_sha1(&bytes)});
             install::restore(c, id, d, &text, origin, loosen, &mut steps).await
         }
-        Cmd::Rules { .. } | Cmd::Check { .. } | Cmd::Plan { .. } | Cmd::Step { .. } => {
+        Cmd::Rules { .. }
+        | Cmd::Check { .. }
+        | Cmd::Plan { .. }
+        | Cmd::Step { .. }
+        | Cmd::Gather { .. }
+        | Cmd::Tune { .. }
+        | Cmd::Run { .. } => {
             bail!("not a write verb")
         }
     };
@@ -379,17 +496,98 @@ fn run(cli: &Cli) -> Result<bool> {
                 Ok(starts)
             })
         }
-        Cmd::Step {
-            step: StepName::Rest { i, out },
-        } => {
+        Cmd::Step { step } => {
+            let (StepName::Rest { i, out }
+            | StepName::Probe { i, out }
+            | StepName::Stops { i, out }
+            | StepName::Window { i, out }
+            | StepName::Spins { i, out }
+            | StepName::Verify { i, out }) = step;
             let inputs = i.load()?;
             ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))
                 .context("installing the Ctrl-C handler")?;
             block_on(async {
                 let (mut c, d) = connect(&cli.baud, id).await?;
                 let servo = servo_name(&mut c, id).await;
-                let (lines, accepted, _) =
-                    steps::step_rest(&mut c, id, &d, &inputs, out, &servo, &STOP).await?;
+                let (lines, accepted, _) = match step {
+                    StepName::Rest { .. } => {
+                        steps::step_rest(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                    }
+                    StepName::Probe { .. } => {
+                        steps::step_probe(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                    }
+                    StepName::Stops { .. } => {
+                        steps::step_stops(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                    }
+                    StepName::Window { .. } => {
+                        steps::step_window(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                    }
+                    StepName::Spins { .. } => {
+                        steps::step_spins(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                    }
+                    StepName::Verify { .. } => {
+                        steps::step_verify(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                    }
+                };
+                for l in &lines {
+                    println!("{l}");
+                }
+                Ok(accepted)
+            })
+        }
+        Cmd::Gather {
+            run,
+            nameplate,
+            thermal,
+            policy,
+            out,
+        } => {
+            for l in gather::gather(run, nameplate, thermal.as_deref(), policy, out)? {
+                println!("{l}");
+            }
+            Ok(true)
+        }
+        Cmd::Tune {
+            inputs,
+            out,
+            tries,
+            loosen,
+        } => {
+            ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))
+                .context("installing the Ctrl-C handler")?;
+            block_on(async {
+                let (mut c, d) = connect(&cli.baud, id).await?;
+                let (lines, accepted) =
+                    tune::tune(&mut c, id, &d, inputs, out, *tries, loosen, &STOP).await?;
+                for l in &lines {
+                    println!("{l}");
+                }
+                Ok(accepted)
+            })
+        }
+        Cmd::Run {
+            nameplate,
+            thermal,
+            policy,
+            out,
+            loosen,
+            tries,
+        } => {
+            let a = run::RunArgs {
+                nameplate,
+                thermal,
+                policy,
+                out,
+                loosen,
+                tries: *tries,
+            };
+            run::admit(&a)?;
+            ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))
+                .context("installing the Ctrl-C handler")?;
+            block_on(async {
+                let (mut c, d) = connect(&cli.baud, id).await?;
+                let servo = servo_name(&mut c, id).await;
+                let (lines, accepted) = run::run(&mut c, id, &d, &a, &servo, &STOP).await?;
                 for l in &lines {
                     println!("{l}");
                 }
@@ -608,5 +806,336 @@ mod tests {
         );
         assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
         let _ = std::fs::remove_dir_all(out);
+    }
+
+    /// `step probe` runs the rest step first into the same folder, then the
+    /// probe; the simulated servo runs no shunt burst, so the probe aborts
+    /// at its first one, through the way out, and both steps are recorded.
+    /// A servo at rest on the bench, a count or so of noise on each
+    /// channel: what the rest step accepts.
+    fn resting() -> Vec<osc_client::fake::TelSample> {
+        use osc_client::fake::{TelSample, TelemetryTick};
+        let noise = |i: u32, k: u32| {
+            let mut h = i.wrapping_mul(0x9E37_79B9) ^ k.wrapping_mul(0x85EB_CA6B);
+            h ^= h >> 15;
+            h = h.wrapping_mul(0x2C1B_3C6D);
+            h ^= h >> 12;
+            (h % 3) as i32 - 1
+        };
+        (0..4096u32)
+            .map(|i| {
+                let at = |base: i32, k: u32| (base + noise(i, k)) as u16;
+                TelSample {
+                    tick: TelemetryTick {
+                        _scan: [0; 10],
+                        pos: at(2041, 1),
+                        vref_raw: at(1490, 2),
+                        vbus_raw: at(1241, 3),
+                        ntc_raw: at(2010, 4),
+                        current_raw: at(1206, 5),
+                        vmotor_a: at(773, 6),
+                        vmotor_b: at(772, 7),
+                        duty_ticks: 0,
+                        current_trough: at(1206, 8),
+                        i_tick_counts: 0,
+                        vdiff_counts: 0,
+                        vmotor_a_trough: at(773, 9),
+                        vmotor_b_trough: at(772, 10),
+                        tick_flags: 0,
+                        sample_tick: i,
+                    },
+                    vbus_counts: 2000,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn step_probe_runs_rest_first_into_the_same_folder() {
+        let (mut c, d) = fake(BaudRate::B3000000);
+        c.pipe_mut().set_track(0, resting());
+        let out = scratch("step-probe");
+        let stop = AtomicBool::new(false);
+        let (lines, accepted, root) = block_on(steps::step_probe(
+            &mut c,
+            Id::new(1),
+            &d,
+            &inputs(),
+            &out,
+            "uid",
+            &stop,
+        ))
+        .expect("runs");
+        let text = lines.join("\n");
+        assert!(!accepted, "{text}");
+        for f in ["run.json", "results/rest.json", "results/probe.json"] {
+            assert!(root.join(f).exists(), "{f}: {text}");
+        }
+        let run: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("run.json")).expect("read"))
+                .expect("json");
+        assert_eq!(run["steps"]["rest"]["state"], "accepted", "{run}");
+        assert_eq!(run["steps"]["probe"]["state"], "aborted", "{run}");
+        assert!(text.contains("step probe aborted"), "{text}");
+        assert!(text.contains("torque_enable 0, read back 0"), "{text}");
+        assert!(text.contains("end position"), "{text}");
+        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        let _ = std::fs::remove_dir_all(out);
+    }
+
+    /// `step stops` runs rest and the probe first into the same folder;
+    /// the simulated servo runs no shunt burst, so the probe aborts and the
+    /// stops step does not start, and it says so.
+    #[test]
+    fn step_stops_starts_only_on_an_accepted_probe() {
+        let (mut c, d) = fake(BaudRate::B3000000);
+        c.pipe_mut().set_track(0, resting());
+        let out = scratch("step-stops");
+        let stop = AtomicBool::new(false);
+        let (lines, accepted, root) = block_on(steps::step_stops(
+            &mut c,
+            Id::new(1),
+            &d,
+            &inputs(),
+            &out,
+            "uid",
+            &stop,
+        ))
+        .expect("runs");
+        let text = lines.join("\n");
+        assert!(!accepted, "{text}");
+        assert!(root.join("results/probe.json").exists(), "{text}");
+        assert!(!root.join("results/stops.json").exists(), "{text}");
+        let run: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("run.json")).expect("read"))
+                .expect("json");
+        assert_eq!(run["steps"]["rest"]["state"], "accepted", "{run}");
+        assert_eq!(run["steps"]["probe"]["state"], "aborted", "{run}");
+        assert!(run["steps"]["stops"].is_null(), "{run}");
+        assert!(
+            text.contains("step stops not run: it needs an accepted probe"),
+            "{text}"
+        );
+        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        let _ = std::fs::remove_dir_all(out);
+
+        let none = steps::StepInputs::load(None, None, None).expect("inputs");
+        let dir = scratch("step-stops-none");
+        let e = block_on(steps::step_stops(
+            &mut c,
+            Id::new(1),
+            &d,
+            &none,
+            &dir,
+            "uid",
+            &stop,
+        ))
+        .expect_err("refused");
+        assert!(format!("{e:#}").contains("--nameplate"), "{e:#}");
+        assert!(!dir.join("uid").exists(), "no run folder");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `step window` chains rest, the probe and the stops into one folder;
+    /// the simulated servo runs no shunt burst, so the probe aborts and
+    /// neither the stops nor the window step starts. Without a nameplate it
+    /// is refused before any folder.
+    #[test]
+    fn step_window_starts_only_on_an_accepted_chain() {
+        let (mut c, d) = fake(BaudRate::B3000000);
+        c.pipe_mut().set_track(0, resting());
+        let out = scratch("step-window");
+        let stop = AtomicBool::new(false);
+        let (lines, accepted, root) = block_on(steps::step_window(
+            &mut c,
+            Id::new(1),
+            &d,
+            &inputs(),
+            &out,
+            "uid",
+            &stop,
+        ))
+        .expect("runs");
+        let text = lines.join("\n");
+        assert!(!accepted, "{text}");
+        assert!(!root.join("results/window.json").exists(), "{text}");
+        let run: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("run.json")).expect("read"))
+                .expect("json");
+        assert_eq!(run["steps"]["probe"]["state"], "aborted", "{run}");
+        assert!(run["steps"]["window"].is_null(), "{run}");
+        assert!(
+            text.contains("step stops not run: it needs an accepted probe"),
+            "{text}"
+        );
+        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        let _ = std::fs::remove_dir_all(out);
+
+        let none = steps::StepInputs::load(None, None, None).expect("inputs");
+        let dir = scratch("step-window-none");
+        let e = block_on(steps::step_window(
+            &mut c,
+            Id::new(1),
+            &d,
+            &none,
+            &dir,
+            "uid",
+            &stop,
+        ))
+        .expect_err("refused");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("step window") && e.contains("--nameplate"),
+            "{e}"
+        );
+        assert!(!dir.join("uid").exists(), "no run folder");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `step spins` chains rest, the probe, the stops and the window step
+    /// into one folder; the simulated servo runs no shunt burst, so the
+    /// probe aborts and nothing after it starts; with no nameplate, refused
+    /// before the bus is touched.
+    #[test]
+    fn step_spins_starts_only_on_an_accepted_chain() {
+        let (mut c, d) = fake(BaudRate::B3000000);
+        c.pipe_mut().set_track(0, resting());
+        let out = scratch("step-spins");
+        let stop = AtomicBool::new(false);
+        let (lines, accepted, root) = block_on(steps::step_spins(
+            &mut c,
+            Id::new(1),
+            &d,
+            &inputs(),
+            &out,
+            "uid",
+            &stop,
+        ))
+        .expect("runs");
+        let text = lines.join("\n");
+        assert!(!accepted, "{text}");
+        assert!(root.join("results/probe.json").exists(), "{text}");
+        assert!(!root.join("results/spins.json").exists(), "{text}");
+        let run: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("run.json")).expect("read"))
+                .expect("json");
+        assert_eq!(run["steps"]["probe"]["state"], "aborted", "{run}");
+        for later in ["stops", "window", "spins"] {
+            assert!(run["steps"][later].is_null(), "{later}: {run}");
+        }
+        assert!(
+            text.contains("step stops not run: it needs an accepted probe"),
+            "{text}"
+        );
+        assert!(!text.contains("step spins refused"), "{text}");
+        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        let _ = std::fs::remove_dir_all(out);
+
+        let none = steps::StepInputs::load(None, None, None).expect("inputs");
+        let dir = scratch("step-spins-none");
+        let e = block_on(steps::step_spins(
+            &mut c,
+            Id::new(1),
+            &d,
+            &none,
+            &dir,
+            "uid",
+            &stop,
+        ))
+        .expect_err("refused");
+        assert!(
+            format!("{e:#}").contains("step spins drives the motor"),
+            "{e:#}"
+        );
+        assert!(!dir.join("uid").exists(), "no run folder");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `step verify` on a servo whose shaft rests by a soft limit: refused
+    /// before any write, the refusal printed and kept in the run folder's
+    /// manifest; with no nameplate, refused before the bus is touched.
+    #[test]
+    fn step_verify_is_refused_by_a_soft_limit_and_keeps_a_run_folder() {
+        let (mut c, d) = fake(BaudRate::B3000000);
+        c.pipe_mut()
+            .sim_mut()
+            .servo_table_mut(0, |t| t.telemetry.estimates.theta_hat_q16 = 240 << 16);
+        let out = scratch("step-verify");
+        let stop = AtomicBool::new(false);
+        let (lines, accepted, root) = block_on(steps::step_verify(
+            &mut c,
+            Id::new(1),
+            &d,
+            &inputs(),
+            &out,
+            "uid",
+            &stop,
+        ))
+        .expect("runs");
+        let text = lines.join("\n");
+        assert!(!accepted, "{text}");
+        assert!(
+            text.contains("refused before any write") && text.contains("turn the horn"),
+            "{text}"
+        );
+        let run: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("run.json")).expect("read"))
+                .expect("json");
+        assert_eq!(run["steps"]["verify"]["state"], "refused", "{run}");
+        assert!(!root.join("results/verify.json").exists());
+        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+
+        let none = steps::StepInputs::load(None, None, None).expect("inputs");
+        let e = block_on(steps::step_verify(
+            &mut c,
+            Id::new(1),
+            &d,
+            &none,
+            &out,
+            "other",
+            &stop,
+        ))
+        .expect_err("refused");
+        assert!(format!("{e:#}").contains("--nameplate"), "{e:#}");
+        assert!(!out.join("other").exists(), "no run folder");
+        let _ = std::fs::remove_dir_all(out);
+    }
+
+    /// A user's nameplate short of a required value never loads: the
+    /// refusal names the file and the field; `step probe` with none given
+    /// is refused before the bus is touched.
+    #[test]
+    fn a_nameplate_file_missing_a_field_is_refused_naming_it() {
+        let dir = scratch("nameplate");
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&files::read(&testdata("nameplate.json")).expect("read"))
+                .expect("json");
+        v.as_object_mut().expect("object").remove("travel_deg");
+        let p = dir.join("nameplate.json");
+        std::fs::write(&p, serde_json::to_vec(&v).expect("json")).expect("write");
+        let e = steps::StepInputs::load(Some(&p), None, None)
+            .err()
+            .expect("refused");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("nameplate.json") && e.contains("no usable travel_deg"),
+            "{e}"
+        );
+
+        let (mut c, d) = fake(BaudRate::B3000000);
+        let none = steps::StepInputs::load(None, None, None).expect("inputs");
+        let e = block_on(steps::step_probe(
+            &mut c,
+            Id::new(1),
+            &d,
+            &none,
+            &dir,
+            "uid",
+            &AtomicBool::new(false),
+        ))
+        .expect_err("refused");
+        assert!(format!("{e:#}").contains("--nameplate"), "{e:#}");
+        assert!(!dir.join("uid").exists(), "no run folder");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
