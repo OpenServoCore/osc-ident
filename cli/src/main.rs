@@ -4,9 +4,11 @@
 //! the motor; `step` runs one measurement step into a run folder; `gather`
 //! turns a run folder into inputs; `tune` settles the speed gain on the
 //! servo with the closed-loop check; `run` does the steps, the gather and
-//! the tune in one.
+//! the tune in one, then the cruises for the friction line and the final
+//! set's check.
 
 mod files;
+mod finish;
 mod gather;
 mod run;
 mod steps;
@@ -144,7 +146,9 @@ enum Cmd {
         loosen: Vec<String>,
     },
     /// The whole identification: the steps through the spins into a run folder, then, every step
-    /// accepted, the gather into its `inputs/` and the tune into its `tune/`. Never saves.
+    /// accepted, the gather into its `inputs/` and the tune into its `tune/`; on the set the tune
+    /// accepts, the cruise step for the friction line, the gather again into `final/inputs/` and
+    /// the final set installed volatile and checked in `final/`. Never saves.
     Run {
         /// The servo's nameplate file.
         #[arg(long)]
@@ -185,7 +189,7 @@ enum StepName {
         out: PathBuf,
     },
     /// Step 3, the stops and the seated R and L: the rest step and the
-    /// probe first, then two seats at each stop, shunt bursts at
+    /// probe first, then three seats at each stop, shunt bursts at
     /// each, and the shaft left near mid travel. Presses the end stops;
     /// metal gears only, for now.
     Stops {
@@ -194,18 +198,31 @@ enum StepName {
         #[arg(long, default_value = "osc-ident-runs")]
         out: PathBuf,
     },
-    /// Step 4, the window term: rest, the probe and the stops first, then
-    /// 24 open-loop onsets from rest near mid travel (48 when the two
-    /// directions differ), fitted after the way out. Drives the motor;
-    /// metal gears only, for now.
+    /// Step 4, the ADC's wide codes and the position table: rest, the
+    /// probe and the stops first, then open-loop slow passes at the
+    /// approach duty stop to stop, each ending pressed on its stop under
+    /// the stall permit, and fast passes at one fifth of the rated speed
+    /// guard to guard; the motor's ripple read as the ruler after the way
+    /// out, the shaft left at mid travel. Presses the end stops; metal
+    /// gears only, for now.
+    Table {
+        #[command(flatten)]
+        i: StepArgs,
+        #[arg(long, default_value = "osc-ident-runs")]
+        out: PathBuf,
+    },
+    /// Step 5, the window term: rest, the probe, the stops and the table
+    /// first, then 24 open-loop onsets from rest near mid travel (48 when
+    /// the two directions differ), fitted after the way out. Drives the
+    /// motor; metal gears only, for now.
     Window {
         #[command(flatten)]
         i: StepArgs,
         #[arg(long, default_value = "osc-ident-runs")]
         out: PathBuf,
     },
-    /// Step 5, free spins and their coasts: rest, the probe, the stops
-    /// and the window term first, then a pilot spin and twelve spins
+    /// Step 6, free spins and their coasts: rest, the probe, the stops,
+    /// the table and the window term first, then a pilot spin and fourteen spins
     /// between the stops at 25, 50 and 75 % of the stated voltage, each
     /// from rest at a guard and cut short of the far one, for Ke, J and the
     /// open-loop friction line; the shaft left at mid travel. Drives the motor fast between
@@ -225,6 +242,21 @@ enum StepName {
         i: StepArgs,
         #[arg(long, default_value = "osc-ident-runs")]
         out: PathBuf,
+    },
+    /// The friction line from closed-loop Velocity cruises at mid travel on
+    /// the installed, stamped set: four speeds from 0.075 of the move speed
+    /// to all of it, two legs each way a speed, each leg sized and centered
+    /// from the travel, the shaft left at the middle. Drives the motor under
+    /// its own loops; changes no constant.
+    Cruise {
+        #[command(flatten)]
+        i: StepArgs,
+        #[arg(long, default_value = "osc-ident-runs")]
+        out: PathBuf,
+        /// A run folder whose stops step gives the travel; the stops the
+        /// installed set holds if omitted.
+        #[arg(long)]
+        run: Option<PathBuf>,
     },
 }
 
@@ -500,9 +532,11 @@ fn run(cli: &Cli) -> Result<bool> {
             let (StepName::Rest { i, out }
             | StepName::Probe { i, out }
             | StepName::Stops { i, out }
+            | StepName::Table { i, out }
             | StepName::Window { i, out }
             | StepName::Spins { i, out }
-            | StepName::Verify { i, out }) = step;
+            | StepName::Verify { i, out }
+            | StepName::Cruise { i, out, .. }) = step;
             let inputs = i.load()?;
             ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))
                 .context("installing the Ctrl-C handler")?;
@@ -519,6 +553,9 @@ fn run(cli: &Cli) -> Result<bool> {
                     StepName::Stops { .. } => {
                         steps::step_stops(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
                     }
+                    StepName::Table { .. } => {
+                        steps::step_table(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                    }
                     StepName::Window { .. } => {
                         steps::step_window(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
                     }
@@ -527,6 +564,19 @@ fn run(cli: &Cli) -> Result<bool> {
                     }
                     StepName::Verify { .. } => {
                         steps::step_verify(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                    }
+                    StepName::Cruise { run, .. } => {
+                        steps::step_cruise(
+                            &mut c,
+                            id,
+                            &d,
+                            &inputs,
+                            out,
+                            &servo,
+                            &STOP,
+                            run.as_deref(),
+                        )
+                        .await?
                     }
                 };
                 for l in &lines {
@@ -636,6 +686,14 @@ mod tests {
     #[test]
     fn the_arguments_parse() {
         Cli::command().debug_assert();
+        let cli = Cli::try_parse_from(["osc-ident", "step", "table", "--nameplate", "np.json"])
+            .expect("step table parses");
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Step {
+                step: StepName::Table { .. }
+            }
+        ));
     }
 
     /// `rules` on the mg90-d inputs writes a set that `check` reads as the
@@ -827,9 +885,8 @@ mod tests {
                 let at = |base: i32, k: u32| (base + noise(i, k)) as u16;
                 TelSample {
                     tick: TelemetryTick {
-                        _scan: [0; 10],
+                        _scan: [0; 9],
                         pos: at(2041, 1),
-                        vref_raw: at(1490, 2),
                         vbus_raw: at(1241, 3),
                         ntc_raw: at(2010, 4),
                         current_raw: at(1206, 5),

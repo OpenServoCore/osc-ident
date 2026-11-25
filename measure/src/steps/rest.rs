@@ -3,10 +3,12 @@
 //! and coasting, the dead-man written first, the raw row for a second.
 //! The estimators are medians and spreads, no fit: each channel's mean and
 //! standard deviation, the same folded by tick modulo 16 (the frame's own
-//! pattern), the asleep and awake current zeros, the rail from `vbus_raw`
-//! with the chip supply from `vref_raw`, the board temperature through the
-//! NTC's nominal beta, and the NTC curve's four words designed from the
-//! board's parts by the stage 1 rule ([`crate::ntc`]).
+//! pattern, the supply's read off the rail tap), the asleep and awake
+//! current zeros, the rail from `vbus_raw` with the chip supply from the
+//! reference's one boot reading (`vref_raw`, a READ) where the servo holds
+//! one, the board temperature through the NTC's nominal beta, and the NTC
+//! curve's four words designed from the board's parts by the stage 1 rule
+//! ([`crate::ntc`]).
 
 use osc_client::descriptor::Descriptor;
 use osc_client::{Client, Error, Id, pipe::Pipe};
@@ -17,14 +19,16 @@ use super::{
 };
 use crate::capture::meta;
 use crate::capture::ripple::{self, Pattern};
-use crate::capture::rows::{Layout, TelFrame};
+use crate::capture::rows::{Layout, TelFrame, telemetry::VREF_RAW};
 use crate::capture::tel::{self, Burst, Line, StreamCfg};
 use crate::envelope::{Envelope, Facts, Rung};
+use crate::fit::widecodes::compensated;
 use crate::guard::{self, Ledger, Way};
 use crate::install::Refused;
 use crate::nameplate::Nameplate;
 use crate::ntc::{self, Parts, Words};
 use crate::state::{self, State, field};
+use osc_servo_core::adc::ADC_WIDE_SLOTS;
 
 pub const STEP: &str = "rest";
 pub const RESULT: &str = "results/rest.json";
@@ -33,7 +37,9 @@ pub const ROWS: u16 = 20_000;
 /// The dead-man the torque-on second runs under.
 pub const DEADMAN_S: f64 = 0.5;
 const METHOD: &str = "rest-noise";
-const REVISION: u32 = 1;
+/// The result's revision: 2 reads the supply's frame pattern off a steady
+/// channel (`frame_ripple.pattern_*`, each channel's `pattern_gain`).
+pub const REVISION: u32 = 2;
 /// The telemetry frame's batch: a pattern in it is the frame's, not the
 /// board's.
 const FOLD: u64 = 16;
@@ -42,7 +48,7 @@ const ADC_TOP: f64 = 4095.0;
 const RAIL_COUNTS: f64 = 8.0;
 /// The chip's internal reference, CH32V006 datasheet nominal.
 const VREF_V: f64 = 1.2;
-/// Reads a position before and after the step is the mean of.
+/// Reads a position, or the rail tap, is the mean of.
 const POS_READS: u32 = 8;
 
 const ZERO_SD_MAX: f64 = 2.0;
@@ -55,17 +61,13 @@ const NTC_C: (f64, f64) = (-10.0, 60.0);
 const FOLD_MAX: f64 = 1.0;
 /// The most the position may move between the two seconds, counts.
 const STILL_MAX: f64 = 5.0;
-/// The raw pos band `vref_raw` is good to 2 counts in, on the dev board's
-/// CH32V006. The ADC reads the reference right after the pot, and outside
-/// the band the reference reading follows the pos code: up to 13 % high
-/// near the top of the pot's range, 2 to 7 counts low under 700, while
-/// the supply itself, the rail and the NTC readings stay put.
-pub const VREF_POS_BAND: (f64, f64) = (700.0, 2750.0);
 
-/// `vref_raw` reads the supply with the pot at `pos`.
-pub fn vref_trusted(pos: f64) -> bool {
-    (VREF_POS_BAND.0..=VREF_POS_BAND.1).contains(&pos)
-}
+/// The rest-row channels the supply's frame pattern is read from, first
+/// usable first. The rail tap reads a share of VSYS against VDD, so it
+/// carries VDD's ripple and not the pot's code; the NTC sits behind the
+/// pot's twin RC filter, so over a frame its pin holds and it reads the
+/// ripple too.
+pub const PATTERN_SOURCES: [&str; 2] = ["vbus_raw", "ntc_raw"];
 
 /// The board's sense chain as the servo's CALIB holds it.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -139,7 +141,7 @@ impl Sense {
     }
 
     /// The rail behind the board's input drop, V, the measured supply in
-    /// place of the nominal when `vref_raw` is given.
+    /// place of the nominal when a `vref_raw` reading is given.
     pub fn rail_v(&self, vbus_raw: f64, vref_raw: Option<f64>) -> f64 {
         let v = vbus_raw / self.rail_counts_per_v();
         vref_raw.map_or(v, |r| v * self.vdd_v(r) / (self.vdd_mv / 1000.0))
@@ -157,35 +159,40 @@ impl Sense {
     }
 }
 
-/// The rail now, V, from a few reads of the pot, the reference and the
-/// rail tap.
+/// One READ of `vref_raw`, the chip's reference as the servo read it once
+/// at boot: the count, or why there is none.
+pub async fn boot_vref<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<u16, String> {
+    match c.read(id, VREF_RAW.addr, VREF_RAW.width as u16).await {
+        Ok(b) => match b.get(..2) {
+            Some([0, 0]) => Err("vref_raw reads 0, the servo took no reading at boot".into()),
+            Some(&[lo, hi]) => Ok(u16::from_le_bytes([lo, hi])),
+            _ => Err(format!("vref_raw came back {} B", b.len())),
+        },
+        Err(e) => Err(format!("vref_raw was not read ({e})")),
+    }
+}
+
+/// The rail now, V, from a few reads of the rail tap and the boot reading
+/// of the reference, the nominal supply without one.
 pub async fn rail_now<P: Pipe>(
     c: &mut Client<P>,
     id: Id,
     d: &Descriptor,
     s: &Sense,
 ) -> Result<f64, Error> {
-    let lo = field(d, "pos")?.addr;
-    let (mut pos, mut vbus, mut vref) = (0.0, 0.0, 0.0);
-    for _ in 0..POS_READS {
-        let b = c.read(id, lo, 6).await?;
-        let w = |k: usize| u16::from_le_bytes([b[k], b[k + 1]]) as f64;
-        pos += w(0);
-        vref += w(2);
-        vbus += w(4);
-    }
-    let n = POS_READS as f64;
-    Ok(rail_of(s, pos / n, vref / n, vbus / n))
+    let vref = boot_vref(c, id).await.ok();
+    rail_at(c, id, d, s, vref).await
 }
 
-/// The rail from the means of `pos`, `vref_raw` and `vbus_raw`: the
-/// measured supply when the reference is trusted at `pos`, else the
-/// nominal.
-pub fn rail_of(s: &Sense, pos: f64, vref_raw: f64, vbus_raw: f64) -> f64 {
-    s.rail_v(
-        vbus_raw,
-        (vref_raw > 0.0 && vref_trusted(pos)).then_some(vref_raw),
-    )
+async fn rail_at<P: Pipe>(
+    c: &mut Client<P>,
+    id: Id,
+    d: &Descriptor,
+    s: &Sense,
+    vref: Option<u16>,
+) -> Result<f64, Error> {
+    let vbus = mean_of(c, id, d, "vbus_raw").await?;
+    Ok(s.rail_v(vbus, vref.map(f64::from)))
 }
 
 pub(crate) async fn pos_now<P: Pipe>(
@@ -193,7 +200,17 @@ pub(crate) async fn pos_now<P: Pipe>(
     id: Id,
     d: &Descriptor,
 ) -> Result<f64, Error> {
-    let f = field(d, "pos")?;
+    mean_of(c, id, d, "pos").await
+}
+
+/// The mean of [`POS_READS`] reads of the two-byte field `name`.
+async fn mean_of<P: Pipe>(
+    c: &mut Client<P>,
+    id: Id,
+    d: &Descriptor,
+    name: &str,
+) -> Result<f64, Error> {
+    let f = field(d, name)?;
     let mut sum = 0.0;
     for _ in 0..POS_READS {
         let b = c.read(id, f.addr, 2).await?;
@@ -258,7 +275,7 @@ const NO_STATS: Stats = Stats {
 };
 
 /// One channel of a capture: as received, with the VDD frame ripple taken
-/// out, and its gain on the reference's pattern.
+/// out, and its gain on the supply's pattern.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Channel {
     pub raw: Stats,
@@ -272,25 +289,72 @@ const NO_CHANNEL: Channel = Channel {
     gain: 0.0,
 };
 
+/// The supply's frame pattern as a steady channel of the rest row reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SupplyPattern {
+    /// The rest-row channel it is read from, one of [`PATTERN_SOURCES`].
+    pub source: &'static str,
+    /// The channel's tick-modulo-16 means less their mean, in its counts.
+    pub counts: Pattern,
+    /// The channel's mean, counts.
+    pub mean: f64,
+}
+
+/// The supply's pattern from the first usable channel of
+/// [`PATTERN_SOURCES`], and why each channel before it was passed over:
+/// absent, its mean within [`RAIL_COUNTS`] of a converter limit, or a
+/// phase missing.
+pub fn supply_pattern(rest: &[TelFrame]) -> (Option<SupplyPattern>, Vec<String>) {
+    let mut passed = Vec::new();
+    for source in PATTERN_SOURCES {
+        let s = ripple::series(rest, source);
+        let Some(st) = stats_of(&s) else {
+            passed.push(format!("the rest row carries no {source}"));
+            continue;
+        };
+        if st.mean <= RAIL_COUNTS || st.mean >= ADC_TOP - RAIL_COUNTS {
+            passed.push(format!(
+                "{source} reads {:.1}, within {RAIL_COUNTS:.0} counts of a converter limit",
+                st.mean
+            ));
+            continue;
+        }
+        match ripple::fold(&s) {
+            Some(counts) => {
+                return (
+                    Some(SupplyPattern {
+                        source,
+                        counts,
+                        mean: st.mean,
+                    }),
+                    passed,
+                );
+            }
+            None => passed.push(format!("{source} misses a tick-modulo-16 phase")),
+        }
+    }
+    (None, passed)
+}
+
 /// Both captures' channels and the frame ripple they were compensated by.
 #[derive(Clone, Debug)]
 pub struct Channels {
-    /// The torque-off capture's `vref_raw` folded by tick modulo 16, its
-    /// mean removed, and that mean; None without a whole pattern.
-    pub vref: Option<(Pattern, f64)>,
-    /// The reference was read at a position it is trusted at.
-    pub trusted: bool,
+    /// The torque-off capture's supply pattern; None when no source is
+    /// usable, and then every gain is 0.
+    pub pattern: Option<SupplyPattern>,
+    /// Why each source before the pattern's, or every one, was passed over.
+    pub passed_over: Vec<String>,
     pub rest: Vec<(&'static str, Channel)>,
     pub raw: Vec<(&'static str, Channel)>,
 }
 
 pub const REST_CHANNELS: [&str; 6] = [
     "pos",
-    "vref_raw",
     "vbus_raw",
     "ntc_raw",
     "current_raw",
     "vmotor_a",
+    "vmotor_b",
 ];
 pub const RAW_CHANNELS: [&str; 6] = [
     "pos",
@@ -303,35 +367,21 @@ pub const RAW_CHANNELS: [&str; 6] = [
 
 impl Channels {
     /// Every channel of both captures, each compensated by the rest
-    /// capture's reference pattern: the raw row carries no `vref_raw`, and
-    /// both bursts start a frame at their first row, so the phase is the
-    /// same.
-    pub fn of(rest: &[TelFrame], raw: &[TelFrame]) -> Self {
-        let vs = ripple::series(rest, "vref_raw");
-        Self::by(
-            rest,
-            raw,
-            ripple::fold(&vs).zip(stats_of(&vs).map(|s| s.mean)),
-            true,
-        )
-    }
-
-    /// Every channel as received, no reference pattern and every gain 0:
-    /// the reference is not trusted at the capture's position.
-    pub fn untrusted(rest: &[TelFrame], raw: &[TelFrame]) -> Self {
-        Self::by(rest, raw, None, false)
-    }
-
-    fn by(
-        rest: &[TelFrame],
-        raw: &[TelFrame],
-        vref: Option<(Pattern, f64)>,
-        trusted: bool,
-    ) -> Self {
+    /// capture's supply pattern: the raw row carries none of the sources,
+    /// and both bursts start a frame at their first row, so the phase is
+    /// the same. The pot's codes are read first as the firmware reads
+    /// them, a wide code as the middle of its band by `slots`.
+    pub fn of(rest: &[TelFrame], raw: &[TelFrame], slots: &[u8; ADC_WIDE_SLOTS]) -> Self {
+        let (pattern, passed_over) = supply_pattern(rest);
         let one = |rows: &[TelFrame], name: &'static str| {
-            let s = ripple::series(rows, name);
-            let (gain, comp) = match &vref {
-                Some((p, _)) => ripple::fit(&s, p),
+            let mut s = ripple::series(rows, name);
+            if name == "pos" {
+                for (_, v) in s.iter_mut() {
+                    *v = compensated(*v as u16, slots);
+                }
+            }
+            let (gain, comp) = match &pattern {
+                Some(p) => ripple::fit(&s, &p.counts),
                 None => (0.0, s.clone()),
             };
             (
@@ -346,8 +396,22 @@ impl Channels {
         Channels {
             rest: REST_CHANNELS.iter().map(|n| one(rest, n)).collect(),
             raw: RAW_CHANNELS.iter().map(|n| one(raw, n)).collect(),
-            vref,
-            trusted,
+            pattern,
+            passed_over,
+        }
+    }
+
+    /// The step's line on where the pattern came from.
+    pub fn said(&self) -> String {
+        let passed = self.passed_over.join("; ");
+        match &self.pattern {
+            Some(p) if passed.is_empty() => {
+                format!("the supply's frame pattern from {}", p.source)
+            }
+            Some(p) => format!("{passed}: the supply's frame pattern from {}", p.source),
+            None => format!(
+                "no supply frame pattern ({passed}): nothing taken out, every channel's gain 0"
+            ),
         }
     }
 
@@ -367,11 +431,11 @@ impl Channels {
 
     /// The frame's own pattern a channel keeps once VDD's is out: flat
     /// within a count, every channel, else warned; not judged without a
-    /// trusted reference. Never a refusal: the supply's frame ripple does
-    /// not keep one shape from capture to capture, so the torque-on
-    /// second can keep over a count of it against the rest second's
-    /// pattern on a healthy board. A channel no row carried (NaN) is no
-    /// flatness.
+    /// supply pattern. Never a refusal: the supply's frame
+    /// ripple does not keep one shape from capture to capture, so the
+    /// torque-on second can keep over a count of it against the rest
+    /// second's pattern on a healthy board. A channel no row carried (NaN)
+    /// is no flatness.
     pub fn pattern_check(&self) -> Check {
         let (worst, fold) = self
             .rest
@@ -387,20 +451,21 @@ impl Channels {
             });
         let worst = if worst.is_empty() { "none" } else { &worst };
         let bound = format!("flat within {FOLD_MAX} count");
-        if !self.trusted {
+        let Some(p) = &self.pattern else {
             return Check {
                 name: "the frame's own pattern".into(),
                 value: format!(
-                    "no trusted reference pattern at this position: tick-modulo-16 means at most {fold:.2} counts off the mean ({worst}), nothing taken out"
+                    "no supply frame pattern: tick-modulo-16 means at most {fold:.2} counts off the mean ({worst}), nothing taken out"
                 ),
                 bound,
                 verdict: Verdict::NotJudged,
             };
-        }
+        };
         Check {
             name: "the frame's own pattern".into(),
             value: format!(
-                "tick-modulo-16 means at most {fold:.2} counts off the mean ({worst}) once the VDD frame ripple is out"
+                "tick-modulo-16 means at most {fold:.2} counts off the mean ({worst}) once the VDD frame ripple from {} is out",
+                p.source
             ),
             bound,
             verdict: if fold <= FOLD_MAX {
@@ -421,7 +486,7 @@ impl Channels {
                             "n": c.raw.n, "mean": c.raw.mean, "min": c.raw.min, "max": c.raw.max,
                             "sd_raw": c.raw.sd, "sd": c.comp.sd,
                             "fold_16_raw": c.raw.fold, "fold_16": c.comp.fold,
-                            "vdd_gain": c.gain,
+                            "pattern_gain": c.gain,
                         }),
                     )
                 })
@@ -452,11 +517,15 @@ struct Before {
     line: Line,
     sense: Sense,
     servo: Map<String, Value>,
+    /// The boot reading of the reference, or why there is none.
+    vref: Result<u16, String>,
     pos: f64,
     rail_v: f64,
     deadman_ticks: u16,
     stream: StreamCfg,
     rungs: [Rung; 2],
+    /// The servo's stored wide-code slots, all 0 when it holds none.
+    slots: [u8; ADC_WIDE_SLOTS],
 }
 
 async fn before<P: Pipe>(rig: &mut Rig<'_, P>, np: &Nameplate) -> Result<Before, Refused> {
@@ -483,10 +552,11 @@ async fn before<P: Pipe>(rig: &mut Rig<'_, P>, np: &Nameplate) -> Result<Before,
             "a fault is latched (fault_flags {faults:#04x}): every burst would carry it; `osc status` names it"
         )));
     }
+    let vref = boot_vref(rig.c, rig.id).await;
     let sense = Sense::of(&state, rig.d)?;
     let servo = meta::servo(&state, rig.d, &line);
     let pos = pos_now(rig.c, rig.id, rig.d).await?;
-    let rail_v = rail_now(rig.c, rig.id, rig.d, &sense).await?;
+    let rail_v = rail_at(rig.c, rig.id, rig.d, &sense, vref.as_ref().ok().copied()).await?;
     let span = ROWS as f64 / sense.tick_hz;
     let rungs = [
         Rung::still("rest, torque off", span, pos),
@@ -504,15 +574,21 @@ async fn before<P: Pipe>(rig: &mut Rig<'_, P>, np: &Nameplate) -> Result<Before,
         )));
     }
     let stream = StreamCfg::read(rig.c, rig.id, rig.d).await?;
+    let slots = state
+        .slots(rig.d)
+        .and_then(|v| <[u8; ADC_WIDE_SLOTS]>::try_from(v).ok())
+        .unwrap_or([0; ADC_WIDE_SLOTS]);
     Ok(Before {
         line,
         sense,
         servo,
+        vref,
         pos,
         rail_v,
         deadman_ticks: deadman as u16,
         stream,
         rungs,
+        slots,
     })
 }
 
@@ -614,6 +690,7 @@ pub async fn rest<P: Pipe>(
         }
     };
     let j = judge(&b, &rest, &raw, np);
+    lines.extend(j.lines);
     let mut checks = j.checks;
     if !exit.torque_off {
         checks.push(Check {
@@ -677,6 +754,7 @@ pub async fn rest<P: Pipe>(
 struct Judged {
     checks: Vec<Check>,
     result: Value,
+    lines: Vec<String>,
 }
 
 fn est(value: f64, unit: &str, source: &str) -> Value {
@@ -696,25 +774,21 @@ fn judge(b: &Before, rest: &Burst, raw: &Burst, np: Option<&Nameplate>) -> Judge
         })
     };
     let pass = |ok: bool| if ok { Verdict::Pass } else { Verdict::Fail };
-    let rest_pos = stats(&rest.rows, "pos").map_or(f64::NAN, |x| x.mean);
-    let trusted = vref_trusted(rest_pos);
-    let ch = if trusted {
-        Channels::of(&rest.rows, &raw.rows)
-    } else {
-        Channels::untrusted(&rest.rows, &raw.rows)
-    };
-    let band = format!(
-        "the horn is at pos {rest_pos:.0}, outside {:.0} to {:.0}, where this chip's reference reading follows the position",
-        VREF_POS_BAND.0, VREF_POS_BAND.1
-    );
-    let (r_pos, r_vref, r_vbus, r_ntc, r_zero, r_a) = (
+    let ch = Channels::of(&rest.rows, &raw.rows, &b.slots);
+    let mut lines = vec![ch.said()];
+    let (r_pos, r_vbus, r_ntc, r_zero, r_a) = (
         ch.rest("pos"),
-        ch.rest("vref_raw").raw,
         ch.rest("vbus_raw").raw,
         ch.rest("ntc_raw").raw,
         ch.rest("current_raw"),
         ch.rest("vmotor_a"),
     );
+    let vref = b.vref.as_ref().ok().map(|&v| f64::from(v));
+    if let Err(why) = &b.vref {
+        lines.push(format!(
+            "{why}: no chip supply figure, the rail read through the nominal vdd_mv"
+        ));
+    }
     let (w_pos, w_zero, w_a, w_b) = (
         ch.raw("pos"),
         ch.raw("current_raw"),
@@ -804,31 +878,30 @@ fn judge(b: &Before, rest: &Burst, raw: &Burst, np: Option<&Nameplate>) -> Judge
         pass(worst_bias <= BIAS_SHARE),
     );
     let vdd_bound = format!("within {:.0}% of vdd_mv {}", 100.0 * VDD_SHARE, s.vdd_mv);
-    let vdd = if trusted {
-        let vdd = s.vdd_v(r_vref.mean);
-        let vdd_off = (vdd * 1000.0 - s.vdd_mv).abs() / s.vdd_mv;
-        check(
-            "chip supply",
-            format!(
-                "{vdd:.3} V from vref_raw {:.1}, {:.2}% off",
-                r_vref.mean,
-                100.0 * vdd_off
-            ),
-            vdd_bound,
-            pass(vdd_off <= VDD_SHARE),
-        );
-        vdd
-    } else {
-        check(
-            "chip supply",
-            format!(
-                "{band}: vref_raw {:.1} is not read as the supply; the nominal vdd_mv {} is used",
-                r_vref.mean, s.vdd_mv
-            ),
-            vdd_bound,
-            Verdict::NotJudged,
-        );
-        s.vdd_mv / 1000.0
+    let vdd = match &b.vref {
+        Ok(v) => {
+            let vdd = s.vdd_v(f64::from(*v));
+            let vdd_off = (vdd * 1000.0 - s.vdd_mv).abs() / s.vdd_mv;
+            check(
+                "chip supply",
+                format!(
+                    "{vdd:.3} V from vref_raw {v}, the boot reading, {:.2}% off",
+                    100.0 * vdd_off
+                ),
+                vdd_bound,
+                pass(vdd_off <= VDD_SHARE),
+            );
+            vdd
+        }
+        Err(why) => {
+            check(
+                "chip supply",
+                format!("{why}; the nominal vdd_mv {} is used", s.vdd_mv),
+                vdd_bound,
+                Verdict::NotJudged,
+            );
+            s.vdd_mv / 1000.0
+        }
     };
     let ntc_c = s.ntc.c_of_raw(r_ntc.mean);
     let ntc_railed = r_ntc.min <= RAIL_COUNTS || r_ntc.max >= ADC_TOP - RAIL_COUNTS;
@@ -843,7 +916,7 @@ fn judge(b: &Before, rest: &Burst, raw: &Burst, np: Option<&Nameplate>) -> Judge
     );
     let cpa = s.counts_per_a();
     let room_a = (ADC_TOP - w_zero.mean) / cpa;
-    let rail = s.rail_v(r_vbus.mean, trusted.then_some(r_vref.mean));
+    let rail = s.rail_v(r_vbus.mean, vref);
     let supply = s.supply_v(rail);
     let stall = np
         .map(|n| Facts::new(n, rail))
@@ -906,34 +979,13 @@ fn judge(b: &Before, rest: &Burst, raw: &Burst, np: Option<&Nameplate>) -> Judge
             Verdict::NotJudged,
         ),
     }
-    let ripple_mv = ch
-        .vref
-        .as_ref()
-        .map(|(p, mean)| ripple::vdd_ripple_mv_pp(p, *mean, vdd));
     check(
         "VDD frame ripple",
-        match ripple_mv {
-            Some(mv) => {
-                format!("{mv:.2} mV pp once a 16-row frame, from vref_raw folded by tick modulo 16")
-            }
-            None if trusted => "no whole vref_raw pattern".into(),
-            None => "no trusted vref_raw pattern at this position".into(),
-        },
+        "no mV figure: vref_raw is one boot reading, no row carries it".into(),
         "reported; every channel's share of it is taken out".into(),
         Verdict::NotJudged,
     );
     checks.push(ch.pattern_check());
-    if !trusted {
-        checks.push(Check {
-            name: "the reference reading".into(),
-            value: format!("{band}: the chip supply and the frame's own pattern were not judged"),
-            bound: format!(
-                "run the step again with the horn inside pos {:.0} to {:.0}",
-                VREF_POS_BAND.0, VREF_POS_BAND.1
-            ),
-            verdict: Verdict::Warn,
-        });
-    }
     let mut check = |name: &str, value: String, bound: String, verdict: Verdict| {
         checks.push(Check {
             name: name.into(),
@@ -1004,14 +1056,13 @@ fn judge(b: &Before, rest: &Burst, raw: &Burst, np: Option<&Nameplate>) -> Judge
             "current_zero_sd_counts": est(ch.rest("current_raw").comp.sd.max(ch.raw("current_raw").comp.sd), "counts", "the larger of the two rows, the VDD frame ripple out"),
             "tap_a_counts": est(w_a.mean, "counts", "raw row vmotor_a, torque on"),
             "tap_b_counts": est(w_b.mean, "counts", "raw row vmotor_b, torque on"),
-            "pot_rest_sd_counts": est(ch.rest("pos").comp.sd, "counts", "rest row pos, torque off, the VDD frame ripple out"),
-            "vdd_frame_ripple_mv_pp": ripple_mv.map_or(Value::Null, |mv| est(mv, "mV", "rest row vref_raw folded by tick modulo 16, reported, not judged")),
-            "vdd_v": if trusted {
-                est(vdd, "V", "rest row vref_raw, the 1.2 V reference")
-            } else {
-                est(vdd, "V", "nominal vdd_mv: the reference is not trusted at the rest position")
+            "pot_rest_sd_counts": est(ch.rest("pos").comp.sd, "counts", "rest row pos, torque off, wide codes at their band's middle by the servo's stored slots, the VDD frame ripple out"),
+            "vdd_frame_ripple_mv_pp": Value::Null,
+            "vdd_v": match vref {
+                Some(_) => est(vdd, "V", "vref_raw, the 1.2 V reference read once at boot"),
+                None => Value::Null,
             },
-            "rail_v": est(rail, "V", if trusted {
+            "rail_v": est(rail, "V", if vref.is_some() {
                 "rest row vbus_raw through the rail divider, the measured supply"
             } else {
                 "rest row vbus_raw through the rail divider, the nominal supply"
@@ -1025,17 +1076,23 @@ fn judge(b: &Before, rest: &Burst, raw: &Burst, np: Option<&Nameplate>) -> Judge
         "ntc_parts": parts,
         "ntc_words": ntc_words,
         "channels": ch.json(),
+        "pos_wide_slots": {"slots": b.slots, "source": "the servo's stored adc_wide_mid_q4: the pot's codes read as the firmware reads them, a wide code at its band's middle"},
         "frame_ripple": {
-            "vref_trusted": trusted,
-            "vref_pattern_counts": ch.vref.as_ref().map_or(Value::Null, |(p, _)| json!(p.to_vec())),
-            "vref_mean_counts": ch.vref.as_ref().map_or(Value::Null, |(_, m)| json!(m)),
-            "vdd_ripple_mv_pp": ripple_mv,
+            "pattern_source": ch.pattern.as_ref().map(|p| p.source),
+            "pattern_counts": ch.pattern.as_ref().map(|p| p.counts.to_vec()),
+            "pattern_mean_counts": ch.pattern.as_ref().map(|p| p.mean),
+            "pattern_passed_over": ch.passed_over,
+            "vdd_ripple_mv_pp": Value::Null,
             "fold": ripple::FOLD,
             "phase": "tick modulo 16 from a burst's first row",
-            "compensation": "each channel less its vdd_gain x vref_pattern_counts[tick % 16]",
+            "compensation": "each channel less its pattern_gain x pattern_counts[tick % 16]",
         },
     });
-    Judged { checks, result }
+    Judged {
+        checks,
+        result,
+        lines,
+    }
 }
 
 #[cfg(test)]
@@ -1058,23 +1115,23 @@ mod tests {
     /// ripple at the bench's gains, and `extra` adds a frame pattern of
     /// its own to the rest row's pos.
     fn rows(extra: impl Fn(u64) -> f64) -> (Vec<TelFrame>, Vec<TelFrame>) {
-        rows_at(2041.0, 1490.0, extra)
+        rows_at(2041.0, extra)
     }
 
-    /// [`rows`] with the pot at `pos` and the reference reading `vref`.
-    fn rows_at(pos: f64, vref: f64, extra: impl Fn(u64) -> f64) -> (Vec<TelFrame>, Vec<TelFrame>) {
+    /// [`rows`] with the pot at `pos`.
+    fn rows_at(pos: f64, extra: impl Fn(u64) -> f64) -> (Vec<TelFrame>, Vec<TelFrame>) {
         let n = |i: u64, k: u64, base: f64, g: f64| {
             (base + g * vdd(i) + 0.4 * noise(i, k)).round() as u16
         };
         let rest = (0..20_000u64)
             .map(|i| TelFrame {
                 tick: i,
-                vref_raw: Some(n(i, 1, vref, 1.0)),
                 pos: Some((pos + 1.15 * vdd(i) + extra(i) + 0.4 * noise(i, 2)).round() as u16),
                 vbus_raw: Some(n(i, 3, 1241.0, 0.73)),
                 ntc_raw: Some(n(i, 4, 2010.0, 1.59)),
                 current_raw: Some(n(i, 5, 1206.0, 0.16)),
                 vmotor_a: Some(n(i, 6, 773.0, 0.5)),
+                vmotor_b: Some(n(i, 12, 772.0, 0.5)),
                 ..TelFrame::default()
             })
             .collect();
@@ -1093,22 +1150,92 @@ mod tests {
         (rest, raw)
     }
 
+    /// The gains are on the rail tap's pattern, in its counts: the rail
+    /// reads the reference's ripple at 0.73, so a channel at 1.59 of the
+    /// reference's is 1.59 / 0.73 of the rail's.
     #[test]
     fn the_vdd_frame_ripple_is_taken_out_and_the_frame_passes() {
         let (rest, raw) = rows(|_| 0.0);
-        let ch = Channels::of(&rest, &raw);
+        let ch = Channels::of(&rest, &raw, &[0; ADC_WIDE_SLOTS]);
+        let p = ch.pattern.as_ref().expect("a pattern");
+        assert_eq!((p.source, ch.passed_over.len()), ("vbus_raw", 0));
+        assert!((p.mean - 1241.0).abs() < 0.5, "{}", p.mean);
         let pos = ch.rest("pos");
         assert!(pos.raw.fold > 1.0, "the ripple shows: {}", pos.raw.fold);
         assert!(pos.comp.fold < 0.3 && pos.comp.sd < pos.raw.sd, "{pos:?}");
         let ntc = ch.rest("ntc_raw").gain;
-        assert!((ntc - 1.59).abs() < 0.05 * 1.59, "{ntc}");
+        assert!((ntc - 1.59 / 0.73).abs() < 0.05 * 1.59 / 0.73, "{ntc}");
         let raw_pos = ch.raw("pos").gain;
         assert!(
-            (raw_pos - 1.15).abs() < 0.05 * 1.15,
+            (raw_pos - 1.15 / 0.73).abs() < 0.05 * 1.15 / 0.73,
             "the raw row by the rest's pattern: {raw_pos}"
         );
+        assert_eq!(ch.rest("vbus_raw").gain, 1.0);
         let c = ch.pattern_check();
         assert_eq!(c.verdict, Verdict::Pass, "{}", c.value);
+        assert!(c.value.contains("from vbus_raw"), "{}", c.value);
+        assert_eq!(ch.said(), "the supply's frame pattern from vbus_raw");
+    }
+
+    /// The rail tap within a converter limit of its top, or absent: the
+    /// pattern comes from the NTC, said; neither usable: no pattern, every
+    /// gain 0, said.
+    #[test]
+    fn the_pattern_falls_back_from_the_rail_to_the_ntc_then_to_none() {
+        let (mut rest, raw) = rows(|_| 0.0);
+        for f in &mut rest {
+            f.vbus_raw = Some(4090);
+        }
+        let ch = Channels::of(&rest, &raw, &[0; ADC_WIDE_SLOTS]);
+        assert_eq!(ch.pattern.as_ref().map(|p| p.source), Some("ntc_raw"));
+        assert!(
+            ch.said()
+                .starts_with("vbus_raw reads 4090.0, within 8 counts of a converter limit"),
+            "{}",
+            ch.said()
+        );
+        let pos = ch.rest("pos");
+        assert!(pos.comp.fold < 0.3, "{pos:?}");
+        let g = ch.raw("pos").gain;
+        assert!((g - 1.15 / 1.59).abs() < 0.05 * 1.15 / 1.59, "{g}");
+
+        for f in &mut rest {
+            f.vbus_raw = None;
+        }
+        let ch = Channels::of(&rest, &raw, &[0; ADC_WIDE_SLOTS]);
+        assert_eq!(ch.pattern.as_ref().map(|p| p.source), Some("ntc_raw"));
+        assert!(
+            ch.said().starts_with("the rest row carries no vbus_raw"),
+            "{}",
+            ch.said()
+        );
+
+        for f in &mut rest {
+            f.ntc_raw = Some(3);
+        }
+        let ch = Channels::of(&rest, &raw, &[0; ADC_WIDE_SLOTS]);
+        assert!(ch.pattern.is_none());
+        assert!(
+            ch.rest.iter().chain(&ch.raw).all(|(_, c)| c.gain == 0.0),
+            "every gain 0"
+        );
+        assert_eq!(ch.rest("pos").comp, ch.rest("pos").raw, "nothing taken out");
+        assert_eq!(
+            ch.said(),
+            "no supply frame pattern (the rest row carries no vbus_raw; ntc_raw reads 3.0, within 8 counts of a converter limit): nothing taken out, every channel's gain 0"
+        );
+        let c = ch.pattern_check();
+        assert_eq!(c.verdict, Verdict::NotJudged, "{}", c.value);
+        let j = judged_rows(2041.0, rest, raw, Ok(1490));
+        assert!(
+            j.lines
+                .iter()
+                .any(|l| l.starts_with("no supply frame pattern"))
+        );
+        let fr = &j.result["frame_ripple"];
+        assert!(fr["pattern_counts"].is_null() && fr["pattern_source"].is_null());
+        assert_eq!(fr["pattern_passed_over"].as_array().map(Vec::len), Some(2));
+        assert_eq!(j.result["channels"]["raw"]["pos"]["pattern_gain"], 0.0);
     }
 
     /// A frame pattern that is not VDD's is said, not refused.
@@ -1116,7 +1243,7 @@ mod tests {
     fn a_frame_pattern_unlike_vdds_is_warned() {
         let own = |i: u64| 2.0 * (2.0 * core::f64::consts::PI * 3.0 * (i % 16) as f64 / 16.0).sin();
         let (rest, raw) = rows(own);
-        let c = Channels::of(&rest, &raw).pattern_check();
+        let c = Channels::of(&rest, &raw, &[0; ADC_WIDE_SLOTS]).pattern_check();
         assert_eq!(c.verdict, Verdict::Warn, "{}", c.value);
         assert!(c.value.contains("(rest pos)"), "{}", c.value);
     }
@@ -1173,9 +1300,59 @@ mod tests {
         }
     }
 
-    /// [`judge`] on the rows of [`rows_at`].
-    fn judged(pos: f64, vref: f64) -> Judged {
-        let (rest, raw) = rows_at(pos, vref, |_| 0.0);
+    /// The horn at rest on the top edge of carry 2047, which skips the 11
+    /// codes 2048..2058: half the rows read 2047, half 2059. Raw that is
+    /// a 12-count flip; read as the firmware reads it, 2047 is the band's
+    /// middle 2052.5, so the pot's rest sd is taken on a 6.5-count flip.
+    #[test]
+    fn the_pot_rest_sd_reads_a_wide_code_at_its_band_middle() {
+        let flip = |i: u64| (i.wrapping_mul(2_654_435_761) >> 7) % 2 == 0;
+        let (mut rest, raw) = rows_at(2047.0, |_| 0.0);
+        for f in &mut rest {
+            f.pos = Some(if flip(f.tick) { 2047 } else { 2059 });
+        }
+        let mut slots = [0u8; ADC_WIDE_SLOTS];
+        slots[7] = 88;
+        let sd = |j: &Judged| {
+            j.result["estimates"]["pot_rest_sd_counts"]["value"]
+                .as_f64()
+                .expect("sd")
+        };
+        let plain = judged_rows(2053.0, rest.clone(), raw.clone(), Ok(1490));
+        let read = judged_with(2053.0, rest, raw, Ok(1490), slots);
+        assert!((sd(&plain) - 6.0).abs() < 0.1, "{}", sd(&plain));
+        assert!((sd(&read) - 3.25).abs() < 0.1, "{}", sd(&read));
+        let mean = read.result["channels"]["rest"]["pos"]["mean"]
+            .as_f64()
+            .expect("mean");
+        assert!((mean - (2052.5 + 2059.0) / 2.0).abs() < 0.2, "{mean}");
+    }
+
+    /// [`judge`] on the rows of [`rows_at`], the boot reading `vref`.
+    fn judged(pos: f64, vref: Result<u16, String>) -> Judged {
+        let (rest, raw) = rows_at(pos, |_| 0.0);
+        judged_rows(pos, rest, raw, vref)
+    }
+
+    /// [`judge`] on `rest` and `raw`, the horn at `pos` before the step,
+    /// the boot reading `vref`.
+    fn judged_rows(
+        pos: f64,
+        rest: Vec<TelFrame>,
+        raw: Vec<TelFrame>,
+        vref: Result<u16, String>,
+    ) -> Judged {
+        judged_with(pos, rest, raw, vref, [0; ADC_WIDE_SLOTS])
+    }
+
+    /// [`judged_rows`] on a servo holding the wide-code `slots`.
+    fn judged_with(
+        pos: f64,
+        rest: Vec<TelFrame>,
+        raw: Vec<TelFrame>,
+        vref: Result<u16, String>,
+        slots: [u8; ADC_WIDE_SLOTS],
+    ) -> Judged {
         let b = Before {
             line: Line {
                 caps: 0,
@@ -1184,6 +1361,7 @@ mod tests {
             },
             sense: sense(),
             servo: Map::new(),
+            vref,
             pos,
             rail_v: 5.0,
             deadman_ticks: 10_000,
@@ -1192,6 +1370,7 @@ mod tests {
                 tick_hz: 20_000,
             },
             rungs: [Rung::still("rest", 1.0, pos), Rung::still("raw", 1.0, pos)],
+            slots,
         };
         judge(
             &b,
@@ -1216,83 +1395,152 @@ mod tests {
             .collect()
     }
 
+    /// The supply is the boot reading of the reference wherever the horn
+    /// rests, the top of travel included, and the rail is read through it.
     #[test]
-    fn the_reference_is_trusted_inside_its_pos_band() {
-        assert!(vref_trusted(700.0) && vref_trusted(2750.0) && vref_trusted(2041.0));
-        assert!(!vref_trusted(699.9) && !vref_trusted(2750.1));
-        assert!(!vref_trusted(f64::NAN));
+    fn the_chip_supply_is_the_boot_reading_wherever_the_horn_rests() {
+        for pos in [2041.0, 3517.0] {
+            let j = judged(pos, Ok(1490));
+            assert!(failed(&j).is_empty(), "{pos}: {:?}", failed(&j));
+            let vdd = named(&j, "chip supply");
+            assert_eq!(vdd.verdict, Verdict::Pass, "{pos}: {}", vdd.value);
+            assert!(
+                vdd.value
+                    .contains("3.299 V from vref_raw 1490, the boot reading"),
+                "{}",
+                vdd.value
+            );
+            assert_eq!(named(&j, "the frame's own pattern").verdict, Verdict::Pass);
+            let est = &j.result["estimates"];
+            assert_eq!(est["vdd_v"]["value"].as_f64(), Some(1.2 * 4096.0 / 1490.0));
+            let vbus = j.result["channels"]["rest"]["vbus_raw"]["mean"]
+                .as_f64()
+                .expect("vbus");
+            assert_eq!(
+                est["rail_v"]["value"].as_f64(),
+                Some(sense().rail_v(vbus, Some(1490.0)))
+            );
+            assert_ne!(
+                sense().rail_v(vbus, Some(1490.0)),
+                sense().rail_v(vbus, None)
+            );
+            let fr = &j.result["frame_ripple"];
+            assert_eq!(fr["pattern_source"], "vbus_raw");
+            assert_eq!(fr["pattern_counts"].as_array().map(Vec::len), Some(16));
+            assert!(fr["vdd_ripple_mv_pp"].is_null() && est["vdd_frame_ripple_mv_pp"].is_null());
+            assert_eq!(named(&j, "VDD frame ripple").verdict, Verdict::NotJudged);
+            assert_eq!(j.result["channels"]["rest"]["vmotor_b"]["n"], 20_000);
+            assert!(j.result["channels"]["rest"].get("vref_raw").is_none());
+            assert_eq!(j.result["revision"], REVISION);
+        }
     }
 
-    /// Near the top of the pot's range the reference reads 13 % high: the
-    /// rail is the nominal supply's, not the reference's.
+    /// A servo that holds no boot reading (`vref_raw` 0), or a READ that
+    /// fails: no supply figure, said, the rail through the nominal supply,
+    /// the pattern and its gains as ever, and the step not refused for it.
     #[test]
-    fn the_rail_is_read_through_the_reference_only_inside_the_band() {
-        let s = sense();
-        assert_eq!(rail_of(&s, 3517.0, 1700.0, 1241.0), s.rail_v(1241.0, None));
-        assert_eq!(
-            rail_of(&s, 2041.0, 1495.0, 1241.0),
-            s.rail_v(1241.0, Some(1495.0))
-        );
-        assert_ne!(rail_of(&s, 2041.0, 1495.0, 1241.0), s.rail_v(1241.0, None));
-        assert_eq!(rail_of(&s, 2041.0, 0.0, 1241.0), s.rail_v(1241.0, None));
+    fn a_zero_boot_reading_reports_no_supply_and_still_corrects() {
+        for (vref, why) in [
+            (
+                Err("vref_raw reads 0, the servo took no reading at boot".to_string()),
+                "vref_raw reads 0",
+            ),
+            (
+                Err("vref_raw was not read (timeout)".to_string()),
+                "not read",
+            ),
+        ] {
+            let j = judged(2041.0, vref);
+            assert!(failed(&j).is_empty(), "{:?}", failed(&j));
+            let vdd = named(&j, "chip supply");
+            assert_eq!(vdd.verdict, Verdict::NotJudged, "{}", vdd.value);
+            assert!(
+                vdd.value.contains(why) && vdd.value.contains("the nominal vdd_mv 3300 is used"),
+                "{}",
+                vdd.value
+            );
+            assert!(
+                j.lines
+                    .iter()
+                    .any(|l| l.contains(why) && l.contains("no chip supply figure")),
+                "{:?}",
+                j.lines
+            );
+            assert_eq!(named(&j, "the frame's own pattern").verdict, Verdict::Pass);
+            let est = &j.result["estimates"];
+            assert!(est["vdd_v"].is_null() && est["vdd_frame_ripple_mv_pp"].is_null());
+            let vbus = j.result["channels"]["rest"]["vbus_raw"]["mean"]
+                .as_f64()
+                .expect("vbus");
+            assert_eq!(
+                est["rail_v"]["value"].as_f64(),
+                Some(sense().rail_v(vbus, None))
+            );
+            assert!(
+                est["rail_v"]["source"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("nominal")),
+                "{}",
+                est["rail_v"]
+            );
+            assert_eq!(j.result["frame_ripple"]["pattern_source"], "vbus_raw");
+            let g = j.result["channels"]["raw"]["pos"]["pattern_gain"]
+                .as_f64()
+                .expect("gain");
+            assert!((g - 1.15 / 0.73).abs() < 0.05 * 1.15 / 0.73, "{g}");
+        }
     }
 
-    /// The horn at pos 3517, the reference reading 1700 for the supply's
-    /// 1495: the supply and the frame pattern are not judged, the nominal
-    /// supply is used, and the step is not refused for it.
-    #[test]
-    fn a_rest_outside_the_reference_band_uses_the_nominal_supply_and_is_not_refused() {
-        let j = judged(3517.0, 1700.0);
-        assert!(failed(&j).is_empty(), "{:?}", failed(&j));
-        let vdd = named(&j, "chip supply");
-        assert_eq!(vdd.verdict, Verdict::NotJudged, "{}", vdd.value);
-        assert!(
-            vdd.value.contains("pos 3517") && vdd.value.contains("700 to 2750"),
-            "{}",
-            vdd.value
-        );
-        let frame = named(&j, "the frame's own pattern");
-        assert_eq!(frame.verdict, Verdict::NotJudged, "{}", frame.value);
-        assert!(
-            frame.value.contains("no trusted reference pattern"),
-            "{}",
-            frame.value
-        );
-        let warn = named(&j, "the reference reading");
-        assert_eq!(warn.verdict, Verdict::Warn, "{}", warn.value);
-        assert!(warn.bound.contains("run the step again"), "{}", warn.bound);
-        let est = &j.result["estimates"];
-        assert_eq!(j.result["frame_ripple"]["vref_trusted"], false);
-        assert_eq!(est["vdd_v"]["value"], 3.3);
-        assert!(
-            est["vdd_v"]["source"]
-                .as_str()
-                .is_some_and(|s| s.contains("nominal")),
-            "{}",
-            est["vdd_v"]
-        );
-        let s = sense();
-        let rail = est["rail_v"]["value"].as_f64().expect("rail");
-        let vbus = j.result["channels"]["rest"]["vbus_raw"]["mean"]
-            .as_f64()
-            .expect("vbus");
-        assert_eq!(rail, s.rail_v(vbus, None));
-        let fr = &j.result["frame_ripple"];
-        assert!(fr["vref_pattern_counts"].is_null() && fr["vref_mean_counts"].is_null());
-        assert!(fr["vdd_ripple_mv_pp"].is_null() && est["vdd_frame_ripple_mv_pp"].is_null());
-        assert_eq!(j.result["channels"]["raw"]["pos"]["vdd_gain"], 0.0);
+    /// A committed rest capture's first 4096 rows
+    /// (`testdata/rest/sources.json`), by its header's names.
+    fn recorded(file: &str) -> Vec<TelFrame> {
+        let path = format!("{}/testdata/rest/{file}", env!("CARGO_MANIFEST_DIR"));
+        let gz = std::fs::read(&path).expect("fixture");
+        let text = String::from_utf8(meta::gunzip(&gz).expect("gzip")).expect("text");
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next().expect("header").split(',').collect();
+        let at = |name: &str| head.iter().position(|h| *h == name).expect(name);
+        let col = |c: &[&str], name: &str| c[at(name)].parse::<u16>().ok();
+        lines
+            .map(|l| {
+                let c: Vec<&str> = l.split(',').collect();
+                TelFrame {
+                    tick: c[at("tick")].parse().expect("tick"),
+                    pos: col(&c, "pos"),
+                    current_raw: col(&c, "current_raw"),
+                    vmotor_a: col(&c, "vmotor_a"),
+                    vbus_raw: col(&c, "vbus_raw"),
+                    ntc_raw: col(&c, "ntc_raw"),
+                    ..TelFrame::default()
+                }
+            })
+            .collect()
     }
 
+    /// The pos ripple left once `ch`'s pattern is out, peak to peak of
+    /// the 16-phase fold, and before.
+    fn pos_ripple(rows: &[TelFrame], ch: &Channels) -> (f64, f64) {
+        let s = ripple::series(rows, "pos");
+        let before = ripple::pp(&ripple::fold(&s).expect("phases"));
+        let p = &ch.pattern.as_ref().expect("a pattern").counts;
+        let after = ripple::compensate(&s, p, ch.rest("pos").gain);
+        (before, ripple::pp(&ripple::fold(&after).expect("phases")))
+    }
+
+    /// On the bench's own rows, the horn mid travel and at the top of
+    /// travel: the rail's pattern leaves under half a count of the frame's
+    /// ripple on pos in both.
     #[test]
-    fn a_rest_inside_the_band_judges_the_supply_from_the_reference() {
-        let j = judged(2041.0, 1490.0);
-        assert!(failed(&j).is_empty(), "{:?}", failed(&j));
-        assert_eq!(named(&j, "chip supply").verdict, Verdict::Pass);
-        assert_eq!(named(&j, "the frame's own pattern").verdict, Verdict::Pass);
-        assert!(!j.checks.iter().any(|c| c.name == "the reference reading"));
-        let est = &j.result["estimates"];
-        assert_eq!(j.result["frame_ripple"]["vref_trusted"], true);
-        assert!(est["vdd_v"]["value"].as_f64().is_some_and(|v| v != 3.3));
-        assert!(j.result["frame_ripple"]["vref_pattern_counts"].is_array());
+    fn the_rails_pattern_takes_the_ripple_off_pos_anywhere_on_travel() {
+        for (file, top) in [("rest-mid.csv.gz", false), ("rest-end.csv.gz", true)] {
+            let rows = recorded(file);
+            let ch = Channels::of(&rows, &[], &[0; ADC_WIDE_SLOTS]);
+            assert_eq!(ch.pattern.as_ref().map(|p| p.source), Some("vbus_raw"));
+            let pos = ch.rest("pos").raw.mean;
+            assert_eq!(pos > 2750.0, top, "{file}: pos {pos}");
+            let (before, after) = pos_ripple(&rows, &ch);
+            assert!(before > 2.0, "{file}: the ripple shows, {before:.2}");
+            assert!(after < 0.5, "{file}: {before:.2} -> {after:.2} counts pp");
+        }
     }
 }

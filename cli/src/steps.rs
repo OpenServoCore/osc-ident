@@ -15,10 +15,12 @@ use osc_measure::envelope::{Envelope, Facts, HeatModel, Rung};
 use osc_measure::inputs::ThermalInputs;
 use osc_measure::nameplate::Nameplate;
 use osc_measure::state;
+use osc_measure::steps::cruise::{self, CruiseInputs};
 use osc_measure::steps::probe::{self, ProbeInputs};
 use osc_measure::steps::rest::{self, DEADMAN_S, ROWS, Sense};
 use osc_measure::steps::spins::{self as spin, SpinsInputs};
 use osc_measure::steps::stops::{self, StopsInputs};
+use osc_measure::steps::table::{self, Schedule, TableInputs};
 use osc_measure::steps::verify::{self, VerifyInputs};
 use osc_measure::steps::window::{self, WindowInputs};
 use osc_measure::steps::{Ended, Rig};
@@ -163,7 +165,7 @@ pub async fn plan<P: Pipe>(
     let heat = match (&facts.r, &i.thermal) {
         (_, None) => Err("no thermal values entered (--thermal)".to_string()),
         (None, _) => Err(
-            "R is not known: the nameplate states no stall current, step 4 measures it".to_string(),
+            "R is not known: the nameplate states no stall current, the probe and the stops step measure it".to_string(),
         ),
         (Some(r), Some(t)) => {
             HeatModel::new(&i.board, t, r.ohm, sense.counts_per_a(), sense.tick_hz)
@@ -244,7 +246,12 @@ fn manifest(uid: &str, ran: &[Ran]) -> Value {
 
 /// A step's lines as the CLI prints them: what it did, its checks, the
 /// way out, its verdict.
-fn said(step: &str, ended: &Ended, checks: &[osc_measure::steps::Check], lines: &mut Vec<String>) {
+pub(crate) fn said(
+    step: &str,
+    ended: &Ended,
+    checks: &[osc_measure::steps::Check],
+    lines: &mut Vec<String>,
+) {
     lines.extend(ended.lines.iter().cloned());
     lines.extend(checks.iter().map(|c| format!("  {}", c.said())));
     lines.push("the way out:".into());
@@ -414,10 +421,11 @@ pub async fn step_probe<P: Pipe>(
     Ok((lines, accepted, root))
 }
 
-/// The step a chained run ends on.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// The step a chained run ends on, in the chain's order.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Last {
     Stops,
+    Table,
     Window,
     Spins,
 }
@@ -490,6 +498,80 @@ pub async fn step_verify<P: Pipe>(
     Ok((lines, accepted, root))
 }
 
+/// `step cruise` into `<out>/<servo>/<UTC time>/`: the friction line from
+/// closed-loop cruises on the installed, stamped set, the travel the stops
+/// step's of the run folder `run` where given, else the set's. The lines it
+/// prints, and whether the line was accepted.
+#[allow(clippy::too_many_arguments)]
+pub async fn step_cruise<P: Pipe>(
+    c: &mut Client<P>,
+    id: Id,
+    d: &Descriptor,
+    i: &StepInputs,
+    out: &Path,
+    servo: &str,
+    stop: &AtomicBool,
+    run: Option<&Path>,
+) -> Result<(Vec<String>, bool, PathBuf)> {
+    let np = i
+        .nameplate
+        .as_ref()
+        .context("step cruise drives the motor: it needs the servo's nameplate (--nameplate)")?;
+    let stops = run
+        .map(|r| -> Result<Value> {
+            let p = r.join(stops::RESULT);
+            serde_json::from_slice(&files::read(&p)?)
+                .with_context(|| format!("parsing {}", p.display()))
+        })
+        .transpose()?;
+    let root = files::run_folder(out, servo)?;
+    let mut sink = DirSink { root: root.clone() };
+    let t0 = unix_s();
+    let clock = unix_s;
+    let ran = {
+        let mut rig = Rig {
+            c,
+            id,
+            d,
+            sink: &mut sink,
+            stop,
+            clock: &clock,
+        };
+        cruise::cruise(
+            &mut rig,
+            &CruiseInputs {
+                nameplate: np,
+                board: &i.board,
+                stops: stops.as_ref(),
+            },
+        )
+        .await
+    };
+    let entry = Ran {
+        step: cruise::STEP,
+        ended: ran.as_ref().ok().map(|r| &r.ended),
+        result: ran.as_ref().ok().and_then(|r| r.result.as_ref()),
+        refused: ran.as_ref().err().map(|e| e.0.clone()),
+        times: (t0, unix_s()),
+    };
+    let mut text = serde_json::to_vec_pretty(&manifest(servo, &[entry]))?;
+    text.push(b'\n');
+    sink.write("run.json", &text)?;
+    let mut lines = Vec::new();
+    let accepted = match ran {
+        Err(e) => {
+            lines.push(format!("refused before any write: {e}"));
+            false
+        }
+        Ok(r) => {
+            said(cruise::STEP, &r.ended, &r.checks, &mut lines);
+            r.accepted()
+        }
+    };
+    lines.push(format!("run folder: {}", root.display()));
+    Ok((lines, accepted, root))
+}
+
 /// `step stops` into `<out>/<servo>/<UTC time>/`: the rest step, the probe
 /// on its result, then the stops on both, into the same folder, each
 /// started only on the one before it accepted. The lines it prints, and
@@ -506,10 +588,26 @@ pub async fn step_stops<P: Pipe>(
     chain(c, id, d, i, out, servo, stop, Last::Stops).await
 }
 
+/// `step table` into `<out>/<servo>/<UTC time>/`: rest, the probe, the
+/// stops, then the table step's slow and fast passes on all three, into
+/// the same folder, each started only on the one before it accepted. The
+/// lines it prints, and whether all four were accepted.
+pub async fn step_table<P: Pipe>(
+    c: &mut Client<P>,
+    id: Id,
+    d: &Descriptor,
+    i: &StepInputs,
+    out: &Path,
+    servo: &str,
+    stop: &AtomicBool,
+) -> Result<(Vec<String>, bool, PathBuf)> {
+    chain(c, id, d, i, out, servo, stop, Last::Table).await
+}
+
 /// `step window` into `<out>/<servo>/<UTC time>/`: rest, the probe, the
-/// stops, then the window term's onsets on all three, into the same
-/// folder, each started only on the one before it accepted. The lines it
-/// prints, and whether all four were accepted.
+/// stops, the table, then the window term's onsets on the first three,
+/// into the same folder, each started only on the one before it accepted.
+/// The lines it prints, and whether all five were accepted.
 #[allow(clippy::too_many_arguments)]
 pub async fn step_window<P: Pipe>(
     c: &mut Client<P>,
@@ -524,9 +622,9 @@ pub async fn step_window<P: Pipe>(
 }
 
 /// `step spins` into `<out>/<servo>/<UTC time>/`: rest, the probe, the
-/// stops, the window term, then the spins on all four, into the same
+/// stops, the table, the window term, then the spins, into the same
 /// folder, each started only on the one before it accepted. The lines it
-/// prints, and whether all five were accepted.
+/// prints, and whether all six were accepted.
 pub async fn step_spins<P: Pipe>(
     c: &mut Client<P>,
     id: Id,
@@ -552,6 +650,7 @@ async fn chain<P: Pipe>(
 ) -> Result<(Vec<String>, bool, PathBuf)> {
     let name = match last {
         Last::Stops => stops::STEP,
+        Last::Table => table::STEP,
         Last::Window => window::STEP,
         Last::Spins => spin::STEP,
     };
@@ -687,9 +786,61 @@ async fn chain<P: Pipe>(
     }
     let mut accepted = stops_ok;
     let mut t4 = t3;
-    if last != Last::Stops {
+    if last >= Last::Table {
         accepted = false;
         if stops_ok {
+            let rest_result = result_of(&mut sink, rest::RESULT, "rest")?;
+            let probe_result = result_of(&mut sink, probe::RESULT, "probe")?;
+            let stops_result = result_of(&mut sink, stops::RESULT, "stops")?;
+            let tabled = {
+                let mut rig = Rig {
+                    c: &mut *c,
+                    id,
+                    d,
+                    sink: &mut sink,
+                    stop,
+                    clock: &clock,
+                };
+                table::table(
+                    &mut rig,
+                    &TableInputs {
+                        nameplate: np,
+                        board: &i.board,
+                        thermal: i.thermal.as_ref(),
+                        rest: &rest_result,
+                        probe: &probe_result,
+                        stops: &stops_result,
+                        schedule: Schedule::PLAN,
+                    },
+                )
+                .await
+            };
+            t4 = unix_s();
+            match &tabled {
+                Err(e) => lines.push(format!("step table refused before any write: {e}")),
+                Ok(t) => {
+                    said(table::STEP, &t.ended, &t.checks, &mut lines);
+                    accepted = t.accepted();
+                }
+            }
+            ran.push((
+                table::STEP,
+                tabled
+                    .as_ref()
+                    .ok()
+                    .map(|t| (t.ended.clone(), t.result.clone())),
+                tabled.as_ref().err().map(|e| e.0.clone()),
+                (t3, t4),
+            ));
+        } else if probe_ok {
+            lines.push("step table not run: it needs an accepted stops step".into());
+        }
+    }
+    let table_ok = accepted;
+    let mut t5 = t4;
+    if last >= Last::Window {
+        accepted = false;
+        if table_ok {
             let rest_result = result_of(&mut sink, rest::RESULT, "rest")?;
             let probe_result = result_of(&mut sink, probe::RESULT, "probe")?;
             let stops_result = result_of(&mut sink, stops::RESULT, "stops")?;
@@ -715,7 +866,7 @@ async fn chain<P: Pipe>(
                 )
                 .await
             };
-            t4 = unix_s();
+            t5 = unix_s();
             match &windowed {
                 Err(e) => lines.push(format!("step window refused before any write: {e}")),
                 Ok(w) => {
@@ -730,10 +881,10 @@ async fn chain<P: Pipe>(
                     .ok()
                     .map(|w| (w.ended.clone(), w.result.clone())),
                 windowed.as_ref().err().map(|e| e.0.clone()),
-                (t3, t4),
+                (t4, t5),
             ));
-        } else if probe_ok {
-            lines.push("step window not run: it needs an accepted stops step".into());
+        } else if stops_ok {
+            lines.push("step window not run: it needs an accepted table step".into());
         }
     }
     if last == Last::Spins {
@@ -767,7 +918,7 @@ async fn chain<P: Pipe>(
                 )
                 .await
             };
-            let t5 = unix_s();
+            let t6 = unix_s();
             match &spun {
                 Err(e) => lines.push(format!("step spins refused before any write: {e}")),
                 Ok(s) => {
@@ -781,9 +932,9 @@ async fn chain<P: Pipe>(
                     .ok()
                     .map(|s| (s.ended.clone(), s.result.clone())),
                 spun.as_ref().err().map(|e| e.0.clone()),
-                (t4, t5),
+                (t5, t6),
             ));
-        } else if stops_ok {
+        } else if table_ok {
             lines.push("step spins not run: it needs an accepted window step".into());
         }
     }
