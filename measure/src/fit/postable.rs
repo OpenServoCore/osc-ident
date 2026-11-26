@@ -43,10 +43,10 @@ pub const SLOPE_HALF: f64 = 24.0;
 pub const SLOPE_STEP: f64 = 4.0;
 /// Counts a band of the direction term covers.
 pub const BAND_COUNTS: f64 = 256.0;
-/// Two same-direction rungs agree within this share of their cycles over
-/// the counts they share, or [`AGREE_MIN_CYCLES`].
+/// Two same-direction rungs' cycles over the counts they share agree
+/// within this share of the travel's cycles, the table's from stop to
+/// stop (plan sec 2.4).
 pub const AGREE_SHARE: f64 = 0.003;
-pub const AGREE_MIN_CYCLES: f64 = 1.0;
 
 const GRID_F: f64 = GRID as f64;
 
@@ -596,12 +596,28 @@ impl Table {
         out
     }
 
-    /// Counts a degree of the output from the ripple, when the motor's
-    /// commutations a revolution and the gear ratio are both known.
-    pub fn scale(&self, ripple_per_rev: Option<u32>, gear_ratio: Option<f64>) -> Option<f64> {
-        let (n, g) = (ripple_per_rev? as f64, gear_ratio?);
-        let v = n * g / (360.0 * self.mean_slope());
+    /// Counts a degree of the output from the ripple, in the frame the
+    /// points write: the stops' span over the output's degrees between
+    /// them, the table's cycles from stop to stop ([`Table::angle_at`])
+    /// times 360 over the motor's events a revolution (the nameplate's
+    /// brushes times rotor segments) times the counted gear ratio (plan
+    /// sec 2.6).
+    pub fn scale(
+        &self,
+        events_per_rev: u32,
+        gear_ratio: f64,
+        raw_min: u16,
+        raw_max: u16,
+    ) -> Option<f64> {
+        let (n, g) = (events_per_rev as f64, gear_ratio);
+        let deg = self.travel_cycles(raw_min, raw_max) * 360.0 / (n * g);
+        let v = (raw_max as f64 - raw_min as f64) / deg;
         (n > 0.0 && g > 0.0 && v.is_finite() && v > 0.0).then_some(v)
+    }
+
+    /// The cycles from stop to stop ([`Table::angle_at`]).
+    pub fn travel_cycles(&self, raw_min: u16, raw_max: u16) -> f64 {
+        self.angle_at(raw_max as f64) - self.angle_at(raw_min as f64)
     }
 
     /// Counts a cycle, end to end over the span.
@@ -711,13 +727,14 @@ pub struct Agreement {
     pub b: f64,
 }
 
-impl Agreement {
-    pub fn limit(&self) -> f64 {
-        AGREE_MIN_CYCLES.max(AGREE_SHARE * self.a.max(self.b))
-    }
+/// Cycles two rungs may differ by on a travel of `travel_cycles`.
+pub fn agree_limit(travel_cycles: f64) -> f64 {
+    AGREE_SHARE * travel_cycles
+}
 
-    pub fn holds(&self) -> bool {
-        (self.a - self.b).abs() <= self.limit()
+impl Agreement {
+    pub fn holds(&self, limit: f64) -> bool {
+        (self.a - self.b).abs() <= limit
     }
 }
 
@@ -870,7 +887,8 @@ mod tests {
         assert!(worst < 0.035, "{worst}");
         let term = direction_term(&up, &down, &t);
         assert!(term.rms < 0.5, "{term:?}");
-        assert!(agreement(&segs[0], &segs[1]).expect("overlap").holds());
+        let limit = agree_limit(t.angle_at(span.hi()) - t.angle_at(span.lo()));
+        assert!(agreement(&segs[0], &segs[1]).expect("overlap").holds(limit));
         assert!(agreement(&segs[0], &segs[2]).is_none());
     }
 
@@ -962,9 +980,57 @@ mod tests {
         assert_eq!(lut(hi), hi as f64);
         let (gmin, gmax) = gains(&p);
         assert!(gmin >= 8 && gmax <= 32, "{gmin} {gmax}");
-        let s = t.scale(Some(6), Some(300.0)).expect("scale");
+        // both stops past the span, where the table runs on its mean slope
+        let s = t.scale(6, 300.0, lo, hi).expect("scale");
         assert!((s - 6.0 * 300.0 / (360.0 * t.mean_slope())).abs() < 1e-9);
-        assert_eq!(t.scale(None, Some(300.0)), None);
+        assert_eq!(t.scale(0, 300.0, lo, hi), None);
         assert!((span.coverage(lo, hi) - 992.0 / 3620.0).abs() < 1e-12);
+    }
+
+    /// A table reading 0.2 cycles a count below 1500 and 0.3 above, on
+    /// 512..3072: its scale is the stops' span over the cycles between
+    /// them, not the middle's slope nor the span's mean; stops past the
+    /// span read the cycles on its mean slope.
+    #[test]
+    fn the_scale_is_the_stop_to_stop_frame() {
+        let span = Span { k0: 32, k1: 192 };
+        let a = |x: f64| 0.2 * x.min(1500.0) + 0.3 * (x - 1500.0).max(0.0);
+        let t = Table {
+            span,
+            angle: span.knots().iter().map(|&x| a(x)).collect(),
+        };
+        let (n, g) = (6, 300.0);
+        let (lo, hi) = (1000u16, 1900u16);
+        let s = t.scale(n, g, lo, hi).expect("scale");
+        let cycles = a(1900.0) - a(1000.0);
+        let want = 900.0 / (cycles * 360.0 / (6.0 * 300.0));
+        assert!((s - want).abs() < 1e-9, "{s} against {want}");
+        let middle = 6.0 * 300.0 / (360.0 * 0.2);
+        let mean = 6.0 * 300.0 / (360.0 * t.mean_slope());
+        assert!((s / middle - 1.0).abs() > 0.05 && (s / mean - 1.0).abs() > 0.05);
+        let (lo, hi) = (200u16, 1900u16);
+        let s = t.scale(n, g, lo, hi).expect("scale");
+        let cycles = a(1900.0) - (a(512.0) - 312.0 * t.mean_slope());
+        let want = 1700.0 / (cycles * 360.0 / (6.0 * 300.0));
+        assert!((s - want).abs() < 1e-9, "{s} against {want}");
+        let s = t.scale(n, g, 200, 3500).expect("scale");
+        assert!((s - mean).abs() < 1e-9, "{s} against {mean}");
+    }
+
+    /// Two fast rungs over a third of a 940-cycle travel: 1.10 cycles
+    /// apart holds, as the travel's share allows 2.82; 3.0 apart refuses.
+    #[test]
+    fn a_pair_agrees_within_a_share_of_the_travel() {
+        let limit = agree_limit(940.0);
+        assert!((limit - 2.82).abs() < 1e-9, "{limit}");
+        let mut k = Agreement {
+            from: 2263.0,
+            to: 3476.0,
+            a: 316.45,
+            b: 315.35,
+        };
+        assert!(k.holds(limit));
+        k.b = k.a - 3.0;
+        assert!(!k.holds(limit));
     }
 }

@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common::{ID, descriptor, every_protection, record, table};
+use common::{ID, descriptor, record, table};
 use futures_lite::future::block_on;
 use osc_client::fake::{FakePipe, TelSample, TelemetryTick};
 use osc_client::pipe::{Pipe, PipeError};
@@ -167,7 +167,6 @@ fn servo_with_vref(
         &descriptor(),
         &rec,
         Some(&table().points),
-        &every_protection(&rec),
         &mut Vec::new(),
     ))
     .expect("the set of record installs");
@@ -765,6 +764,40 @@ mod probe {
             "{:?}",
             p.ended.why
         );
+        ends(&mut c, &before, &p);
+    }
+
+    /// Soft limits 0 / 0, off: the step widens them to the physical range
+    /// in one write and the way out puts 0 / 0 back in one write, neither
+    /// a side alone the servo would refuse.
+    #[test]
+    fn soft_limits_off_go_out_and_back_whole() {
+        let (mut c, writes, rest) = rested(BaudRate::B3000000);
+        block_on(c.write(ID, SOFT, &[0; 8])).expect("soft limits off");
+        let phys = block_on(c.read(ID, 0x020, 8)).expect("stops");
+        writes.borrow_mut().clear();
+        let before = table_bytes(&mut c);
+        assert_eq!(before[0], [0; 8]);
+        let p = probe_on(
+            &mut c,
+            &nameplate(),
+            Some(&thermal()),
+            &rest,
+            &AtomicBool::new(true),
+            &mut MemSink::default(),
+        )
+        .expect("starts");
+        assert_eq!(p.ended.way, Way::Interrupted, "{:?}", p.ended.why);
+        let soft: Vec<Vec<u8>> = writes
+            .borrow()
+            .iter()
+            .filter(|(a, _)| (SOFT..SOFT + 8).contains(a))
+            .map(|(a, b)| {
+                assert_eq!(*a, SOFT, "a soft limit written alone");
+                b.clone()
+            })
+            .collect();
+        assert_eq!(soft, [phys, vec![0; 8]]);
         ends(&mut c, &before, &p);
     }
 

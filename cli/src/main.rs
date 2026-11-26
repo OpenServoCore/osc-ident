@@ -1,17 +1,21 @@
-//! osc-ident: a servo's constant set, and the safe path that puts a set on
-//! a servo. `rules` touches no servo; `check` and `plan` only read;
+//! osc-ident: the identification, calibration and tuning tool. A servo's
+//! constant set, and the safe path that puts a set on a servo. `rules`
+//! touches no servo; `check`, `plan` and `table` only read;
 //! `install`, `save` and `restore` write with torque off and never drive
 //! the motor; `step` runs one measurement step into a run folder; `gather`
 //! turns a run folder into inputs; `tune` settles the speed gain on the
 //! servo with the closed-loop check; `run` does the steps, the gather and
 //! the tune in one, then the cruises for the friction line and the final
-//! set's check.
+//! set's check. The tool reports measurements, calculations and their
+//! spread; judging them is the user's, so a set installs whatever it
+//! moves, each change printed.
 
 mod files;
 mod finish;
 mod gather;
 mod run;
 mod steps;
+mod table;
 mod tune;
 
 use std::path::{Path, PathBuf};
@@ -39,7 +43,8 @@ const DESCRIPTORS: &[&str] = &[include_str!("../../../descriptors/osc-servo/0.1.
 #[command(
     name = "osc-ident",
     version,
-    about = "A servo's constant set, and the safe path that puts it on the servo"
+    about = "The identification, calibration and tuning tool: a servo's constant set, and the safe path that puts it on the servo",
+    long_about = "The identification, calibration and tuning tool: a servo's constant set, and the safe path that puts it on the servo. It reports measurements, calculations and their spread; judging them is the user's, so a set installs whatever it moves, each change printed."
 )]
 struct Cli {
     /// The servo's bus id.
@@ -77,6 +82,12 @@ enum Cmd {
         #[arg(long)]
         set: PathBuf,
     },
+    /// The servo's position table: state, stops, nonzero calibration points, grade. Writes nothing.
+    Table {
+        /// The table and its report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Make the servo equal the set, volatile, every write read back, then stamp it.
     Install {
         #[arg(long)]
@@ -98,9 +109,6 @@ enum Cmd {
     Restore {
         #[arg(long = "from")]
         from: PathBuf,
-        /// The protection fields the restore may set to protect less.
-        #[arg(long, num_args = 1..)]
-        loosen: Vec<String>,
     },
     /// The run this tool would do on the servo, with its numbers and the five budgets. Reads only.
     Plan {
@@ -141,9 +149,6 @@ enum Cmd {
         out: PathBuf,
         #[arg(long, default_value_t = osc_measure::tune::TRIES)]
         tries: u32,
-        /// The protection fields the tune's sets may move to protect less than the servo holds.
-        #[arg(long, num_args = 1..)]
-        loosen: Vec<String>,
     },
     /// The whole identification: the steps through the spins into a run folder, then, every step
     /// accepted, the gather into its `inputs/` and the tune into its `tune/`; on the set the tune
@@ -162,9 +167,6 @@ enum Cmd {
         /// Where the run folder `<servo uid>/<UTC time>/` goes.
         #[arg(long)]
         out: PathBuf,
-        /// The protection fields the tune's sets may move to protect less than the servo holds.
-        #[arg(long, num_args = 1..)]
-        loosen: Vec<String>,
         #[arg(long, default_value_t = osc_measure::tune::TRIES)]
         tries: u32,
     },
@@ -262,7 +264,11 @@ enum StepName {
 
 #[derive(clap::Args, Debug)]
 struct StepArgs {
-    /// The servo's nameplate file (JSON, the rules' nameplate.json).
+    /// The servo's nameplate file (JSON, the rules' nameplate.json): the
+    /// maker's sheet (gear class, operating and run voltage, no-load and
+    /// stall rows, derates), the counted gear ratio, the travel, the count's
+    /// sense, and the motor's brushes and rotor_segments (commutator
+    /// segments), counted on a teardown or stated by the maker.
     #[arg(long)]
     nameplate: Option<PathBuf>,
     /// The user's thermal values (JSON, the rules' thermal.json).
@@ -292,9 +298,6 @@ struct WriteArgs {
     /// The table file of a LIVE set's points; `<pair>.pos_lut.json` beside the set if omitted.
     #[arg(long)]
     table: Option<PathBuf>,
-    /// The protection fields the set may move to protect less than the servo holds.
-    #[arg(long, num_args = 1..)]
-    loosen: Vec<String>,
 }
 
 fn rules(
@@ -438,7 +441,6 @@ async fn write_verb<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor, cmd: &Cm
                 d,
                 &file,
                 table.as_ref().map(|t| &t.points),
-                &w.loosen,
                 &mut steps,
             )
             .await
@@ -454,20 +456,20 @@ async fn write_verb<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor, cmd: &Cm
                 d,
                 &file,
                 table.as_ref().map(|t| &t.points),
-                &w.loosen,
                 &mut sink,
                 &mut steps,
             )
             .await
         }
-        Cmd::Restore { from, loosen } => {
+        Cmd::Restore { from } => {
             let bytes = files::read(from)?;
             let text = String::from_utf8(bytes.clone()).context("a record is UTF-8")?;
             let origin = json!({"from": "a record restored", "file": from.display().to_string(), "sha1": set::file_sha1(&bytes)});
-            install::restore(c, id, d, &text, origin, loosen, &mut steps).await
+            install::restore(c, id, d, &text, origin, &mut steps).await
         }
         Cmd::Rules { .. }
         | Cmd::Check { .. }
+        | Cmd::Table { .. }
         | Cmd::Plan { .. }
         | Cmd::Step { .. }
         | Cmd::Gather { .. }
@@ -516,6 +518,19 @@ fn run(cli: &Cli) -> Result<bool> {
         Cmd::Check { set } => block_on(async {
             let (mut c, d) = connect(&cli.baud, id).await?;
             check(&mut c, id, &d, set).await
+        }),
+        Cmd::Table { json } => block_on(async {
+            let (mut c, d) = connect(&cli.baud, id).await?;
+            let t = table::read(&mut c, id, &d).await?;
+            if let Some(w) = t.warning() {
+                eprintln!("{w}");
+            }
+            if *json {
+                println!("{}", t.json()?);
+            } else {
+                print!("{}", t.text());
+            }
+            Ok(true)
         }),
         Cmd::Plan { i } => {
             let inputs = i.load()?;
@@ -597,18 +612,13 @@ fn run(cli: &Cli) -> Result<bool> {
             }
             Ok(true)
         }
-        Cmd::Tune {
-            inputs,
-            out,
-            tries,
-            loosen,
-        } => {
+        Cmd::Tune { inputs, out, tries } => {
             ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))
                 .context("installing the Ctrl-C handler")?;
             block_on(async {
                 let (mut c, d) = connect(&cli.baud, id).await?;
                 let (lines, accepted) =
-                    tune::tune(&mut c, id, &d, inputs, out, *tries, loosen, &STOP).await?;
+                    tune::tune(&mut c, id, &d, inputs, out, *tries, &STOP).await?;
                 for l in &lines {
                     println!("{l}");
                 }
@@ -620,7 +630,6 @@ fn run(cli: &Cli) -> Result<bool> {
             thermal,
             policy,
             out,
-            loosen,
             tries,
         } => {
             let a = run::RunArgs {
@@ -628,7 +637,6 @@ fn run(cli: &Cli) -> Result<bool> {
                 thermal,
                 policy,
                 out,
-                loosen,
                 tries: *tries,
             };
             run::admit(&a)?;
@@ -694,6 +702,8 @@ mod tests {
                 step: StepName::Table { .. }
             }
         ));
+        let cli = Cli::try_parse_from(["osc-ident", "table", "--json"]).expect("table parses");
+        assert!(matches!(cli.cmd, Cmd::Table { json: true }));
     }
 
     /// `rules` on the mg90-d inputs writes a set that `check` reads as the
@@ -718,19 +728,12 @@ mod tests {
         let table =
             TableFile::parse(&std::fs::read_to_string(testdata("pos_lut.json")).expect("read"))
                 .expect("table");
-        let loosen: Vec<String> = record
-            .values()
-            .iter()
-            .filter(|(n, _)| set::looser(n).is_some())
-            .map(|(n, _)| n.to_string())
-            .collect();
         block_on(install::install(
             &mut c,
             id,
             &d,
             &record,
             Some(&table.points),
-            &loosen,
             &mut Vec::new(),
         ))
         .expect("the servo takes the set of record");
@@ -755,7 +758,6 @@ mod tests {
             &d,
             &ours,
             named.as_ref().map(|t| &t.points),
-            &[],
             &mut steps,
         ))
         .expect("installs");
