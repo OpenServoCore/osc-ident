@@ -1,3 +1,9 @@
 [workspace]
 resolver = "2"
-members  = ["measure", "inputs", "cli"]
+members  = ["measure", "inputs", "cli", "web-ident"]
+
+# The web package ships over the network; size over speed (host-side code, no tick budget).
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
