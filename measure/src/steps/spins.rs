@@ -48,7 +48,8 @@ use super::runway::{
 use super::seek::{self, POLL_S, WINDOW_S};
 use super::stops::{self, FromProbe, POLL_DEADMAN_S};
 use super::{
-    Check, Ended, Halt, Rig, Taken, Verdict, interrupted, keep_all, read_u16, rest, write,
+    Check, Ended, Halt, Rig, Scatter, Taken, Verdict, estimate, interrupted, keep_all, read_u16,
+    rest, write,
 };
 use crate::Board;
 use crate::capture::meta;
@@ -57,7 +58,7 @@ use crate::capture::tel::{self, Line, StreamCfg};
 use crate::envelope::{DRIVE_DEADMAN_S, Envelope, Facts, HeatModel, Kind, Resistance, Rung};
 use crate::fit::coast::{self, CoastKe, KePooled};
 use crate::fit::runup::{self, Inertia, RowScales, RunUp};
-use crate::fit::{mean, median, polyfit};
+use crate::fit::{line_se, mean, median, polyfit};
 use crate::guard::{self, Ledger, Way};
 use crate::inputs::ThermalInputs;
 use crate::install::Refused;
@@ -160,6 +161,9 @@ pub struct SpinsInputs<'a> {
     pub probe: &'a Value,
     pub stops: &'a Value,
     pub window: Option<&'a Value>,
+    /// The same run's `results/table.json`, whose pot holes the spins' pot
+    /// steps leave out; none where the run holds none.
+    pub table: Option<&'a Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -211,6 +215,7 @@ struct Before {
     pwm_arr: f64,
     counts_per_a: f64,
     counts_per_v: f64,
+    holes: crate::screens::Holes,
 }
 
 fn num(state: &State, d: &osc_client::descriptor::Descriptor, name: &str) -> Result<f64, Refused> {
@@ -282,6 +287,10 @@ async fn before<P: Pipe>(rig: &mut Rig<'_, P>, i: &SpinsInputs<'_>) -> Result<Be
     let probe = FromProbe::of(i.probe)?;
     let stops = FromStops::of(i.stops)?;
     let window = window_term(i.window)?;
+    let holes = match i.table {
+        Some(t) => crate::screens::Holes::of_table(t, super::table::RESULT).map_err(Refused)?,
+        None => crate::screens::Holes::none(format!("the run holds no {}", super::table::RESULT)),
+    };
     let state = state::read(rig.c, rig.id, rig.d).await?;
     if state.torque {
         return Err(Refused(
@@ -299,7 +308,7 @@ async fn before<P: Pipe>(rig: &mut Rig<'_, P>, i: &SpinsInputs<'_>) -> Result<Be
     };
     if faults != 0 {
         return Err(Refused(format!(
-            "a fault is latched (fault_flags {faults:#04x}): `osc status` names it"
+            "a fault is latched (fault_flags {faults:#04x}): `osc-bus status` names it"
         )));
     }
     let stored = state
@@ -420,6 +429,7 @@ async fn before<P: Pipe>(rig: &mut Rig<'_, P>, i: &SpinsInputs<'_>) -> Result<Be
         pwm_arr,
         counts_per_a: sense.counts_per_a(),
         counts_per_v: sense.terminal_counts_per_v(),
+        holes,
     };
     if b.approach_q15 > b.top_q15 {
         return Err(Refused(format!(
@@ -929,11 +939,14 @@ pub struct PerRev {
 }
 
 /// The open-loop friction line: steady current against steady speed over
-/// each level and direction's mean.
+/// each level and direction's mean, with the standard errors from the
+/// points' residuals, as the cruise step's line carries them; none under
+/// three points.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenLine {
     pub coulomb_ma: f64,
     pub viscous_ma_s_per_rad: f64,
+    pub se: Option<(f64, f64)>,
     pub points: Vec<LinePoint>,
 }
 
@@ -1219,6 +1232,7 @@ fn open_line(steady: &[Steady]) -> (Option<OpenLine>, Vec<(LinePoint, f64)>) {
     let line = polyfit::<2>(&w, &i).map(|[a, b]| OpenLine {
         coulomb_ma: a,
         viscous_ma_s_per_rad: b,
+        se: line_se(&w, &i, a, b),
         points: kept,
     });
     (line, aside)
@@ -1765,8 +1779,13 @@ pub fn advice(name: &str) -> &'static str {
     }
 }
 
-fn est(value: f64, unit: &str, source: &str) -> Value {
-    json!({"value": value, "lo": null, "hi": null, "unit": unit, "source": source})
+fn pooled(p: &coast::Pooled, unit: &str, source: &str) -> Value {
+    estimate(
+        p.mean,
+        p.sd.map_or(Scatter::Once(p.n), |sd| Scatter::of(sd, p.n)),
+        unit,
+        source,
+    )
 }
 
 /// Step 5 on the servo: the pilot and the spins, then the way out.
@@ -1895,7 +1914,7 @@ pub async fn spins<P: Pipe>(rig: &mut Rig<'_, P>, i: &SpinsInputs<'_>) -> Result
             after.map_or("a position not read".into(), |p| format!("{p:.0}"))
         ));
     }
-    let result = result_json(
+    let mut result = result_json(
         &b,
         &found,
         judged.as_ref(),
@@ -1905,6 +1924,14 @@ pub async fn spins<P: Pipe>(rig: &mut Rig<'_, P>, i: &SpinsInputs<'_>) -> Result
         &exit,
         after,
     );
+    if finished {
+        let driven: Vec<&[TelFrame]> = found
+            .spins
+            .iter()
+            .map(|s| taken[s.drive_k].burst.rows.as_slice())
+            .collect();
+        super::with_pot_step4(&mut result, &driven, &b.holes, "the spins, the pilot's too");
+    }
     let mut text = serde_json::to_vec_pretty(&result).unwrap_or_default();
     text.push(b'\n');
     match rig.sink.write(RESULT, &text) {
@@ -1973,13 +2000,18 @@ fn result_json(
         };
         estimates.insert(
             "events_per_rev".into(),
-            est(j.per_rev.value as f64, "events/rev", &j.per_rev.source),
+            estimate(
+                j.per_rev.value as f64,
+                Scatter::Nominal,
+                "events/rev",
+                &j.per_rev.source,
+            ),
         );
         if let Some(p) = &j.ke {
             estimates.insert(
                 "ke_v_s_per_rad".into(),
-                est(
-                    p.all.mean,
+                pooled(
+                    &p.all,
                     "V s/rad",
                     &format!(
                         "the mean over {} coasts, the first {} spins each way a level{}, through the ladder notebook's gate: each coast's EMF over its ripple speed in its whole cycles nearest 10 ms, the tap zero {}",
@@ -1997,8 +2029,8 @@ fn result_json(
         if let Ok(i) = &j.inertia {
             estimates.insert(
                 "j_kg_m2".into(),
-                est(
-                    i.j.mean,
+                pooled(
+                    &i.j,
                     "kg m^2",
                     &format!(
                         "the mean over {} run-ups from rest at {:.0}% of the stated voltage, each against its own coast, through the order count, {g_words}",
@@ -2010,13 +2042,28 @@ fn result_json(
         }
         if let Some(l) = &j.line {
             let src = format!(
-                "the line of the steady winding current on the steady ripple speed over {} level and direction means, both directions pooled, {g_words}; no in-drive current offset taken off",
-                l.points.len()
+                "the line of the steady winding current on the steady ripple speed over {} level and direction means, both directions pooled, {g_words}; no in-drive current offset taken off{}",
+                l.points.len(),
+                if l.se.is_some() {
+                    "; its sd and band the standard error from the means' residuals"
+                } else {
+                    ""
+                }
             );
-            estimates.insert("friction_coulomb_ma".into(), est(l.coulomb_ma, "mA", &src));
+            let n = l.points.len();
+            let s = |se: Option<f64>| se.map_or(Scatter::Once(n), |se| Scatter::of(se, n));
+            estimates.insert(
+                "friction_coulomb_ma".into(),
+                estimate(l.coulomb_ma, s(l.se.map(|s| s.0)), "mA", &src),
+            );
             estimates.insert(
                 "friction_viscous_ma_s_per_rad".into(),
-                est(l.viscous_ma_s_per_rad, "mA per motor rad/s", &src),
+                estimate(
+                    l.viscous_ma_s_per_rad,
+                    s(l.se.map(|s| s.1)),
+                    "mA per motor rad/s",
+                    &src,
+                ),
             );
         }
         let wiring = |bridge: i8| cfg.logical(bridge);
@@ -2342,8 +2389,7 @@ mod tests {
         .expect("connect");
         let stored = block_on(c.read(ID, addr(&d, "drive_polarity"), 1)).expect("read")[0] != 0;
         log.borrow_mut().clear();
-        let board: Board =
-            serde_json::from_str(include_str!("../../boards/osc-dev-v006.json")).expect("board");
+        let board: Board = crate::steps::testkit::board();
         let th: ThermalInputs =
             serde_json::from_str(include_str!("../../testdata/mg90-d/thermal.json"))
                 .expect("thermal");
@@ -2373,6 +2419,7 @@ mod tests {
                     probe: &probe,
                     stops: &stops,
                     window: window.as_ref(),
+                    table: None,
                 },
             ))
         };
@@ -2467,6 +2514,7 @@ mod tests {
             block_on(c.read(ID, addr(&d, "torque_enable"), 1)).expect("read"),
             [0]
         );
+        crate::steps::testkit::fields_back(&mut c, &d, true, &e.exit.to_string());
         let lines = e.lines.join("\n");
         assert!(lines.contains("to the low guard 682"), "{lines}");
         assert!(lines.contains("kept "), "the captures are kept: {lines}");
@@ -2907,9 +2955,10 @@ mod tests {
 
     /// The open-loop line needs two levels: one level's two directions
     /// fit nothing, and its check refuses saying the higher levels did not
-    /// run. A point whose pot counts a ripple revolution lie more than
-    /// 15 % from the run's median is set aside, and the line still needs
-    /// two levels without it.
+    /// run. Its standard errors are the least-squares ones from the means'
+    /// residuals, none from two means. A point whose pot counts a ripple
+    /// revolution lie more than 15 % from the run's median is set aside,
+    /// and the line still needs two levels without it.
     #[test]
     fn the_friction_line_needs_two_levels_that_agree() {
         let at = |level: f64, dir: i8, w: f64, i: f64, cpr: f64| Steady {
@@ -2935,6 +2984,25 @@ mod tests {
         let (l, aside) = open_line(&run2);
         let l = l.expect("a line");
         assert!(aside.is_empty() && l.points.len() == 4, "{l:?}");
+        let (w, i) = ([545.0, 602.0, 1330.0, 1379.0], [89.2, 74.6, 118.8, 105.5]);
+        let (a, b) = (l.coulomb_ma, l.viscous_ma_s_per_rad);
+        let xm = w.iter().sum::<f64>() / 4.0;
+        let sxx: f64 = w.iter().map(|x| (x - xm) * (x - xm)).sum();
+        let s2 = w
+            .iter()
+            .zip(i)
+            .map(|(x, y)| (y - a - b * x) * (y - a - b * x))
+            .sum::<f64>()
+            / 2.0;
+        let (a_se, b_se) = l.se.expect("four points give the standard errors");
+        assert!((a_se - (s2 * (0.25 + xm * xm / sxx)).sqrt()).abs() < 1e-9);
+        assert!((b_se - (s2 / sxx).sqrt()).abs() < 1e-12);
+        let (two, _) = open_line(&[run2[0].clone(), run2[2].clone()]);
+        assert_eq!(
+            two.expect("two levels").se,
+            None,
+            "two points leave no residual"
+        );
         // the 75 % up point read at half its speed: 48 counts a revolution
         run2.push(at(0.75, 1, 1029.0, 143.8, 48.0));
         let (l, aside) = open_line(&run2);
@@ -2965,8 +3033,7 @@ mod tests {
 
     /// The bench servo's class, a 5 V rail, the probe's R, the stops found.
     fn envelope() -> Envelope {
-        let board: Board =
-            serde_json::from_str(include_str!("../../boards/osc-dev-v006.json")).expect("board");
+        let board: Board = crate::steps::testkit::board();
         let thermal: ThermalInputs =
             serde_json::from_str(include_str!("../../testdata/mg90-d/thermal.json"))
                 .expect("thermal");

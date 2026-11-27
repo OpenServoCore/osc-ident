@@ -163,6 +163,8 @@ impl HeatModel {
             value,
             lo: None,
             hi: None,
+            sd: None,
+            n: None,
             unit: unit.into(),
             source: Source::default(),
         };
@@ -629,7 +631,7 @@ mod tests {
     use crate::nameplate::VoltRange;
 
     fn board() -> Board {
-        serde_json::from_str(include_str!("../boards/osc-dev-v006.json")).expect("board")
+        crate::steps::testkit::board()
     }
 
     fn thermal() -> ThermalInputs {
@@ -909,6 +911,7 @@ mod tests {
 
         np.stall = vec![crate::nameplate::Stall {
             at_v: 4.8,
+            torque_kg_cm: None,
             current_a: Some(1.2),
         }];
         np.operating_v = Some(VoltRange { min: 4.8, max: 6.6 });

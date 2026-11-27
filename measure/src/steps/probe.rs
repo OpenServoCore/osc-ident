@@ -37,8 +37,8 @@ use serde_json::{Map, Value, json};
 
 use super::polarity::{self, Comp, Ladder, LadderCfg, OnServo, Outcome};
 use super::{
-    Check, Ended, Halt, Rig, Taken, Verdict, interrupted, keep_all, mode_value, read_u8, rest,
-    shunt, write,
+    Check, Ended, Halt, Rig, Scatter, Taken, Verdict, estimate, interrupted, keep_all, mode_value,
+    read_u8, rest, shunt, write,
 };
 use crate::Board;
 use crate::capture::burst::{self, CHANS_DIFF, Capture};
@@ -728,27 +728,22 @@ async fn before<P: Pipe>(rig: &mut Rig<'_, P>, i: &ProbeInputs<'_>) -> Result<Be
     };
     if faults != 0 {
         return Err(Refused(format!(
-            "a fault is latched (fault_flags {faults:#04x}): `osc status` names it"
+            "a fault is latched (fault_flags {faults:#04x}): `osc-bus status` names it"
         )));
     }
     let b = i.board;
     if !(b.oc_trip_ma.is_finite() && b.oc_trip_ma > 0.0) {
-        return Err(Refused(format!(
-            "the board's description ({}) states no overcurrent trip: before R is measured a burst is priced blocked at the trip, so part A cannot be priced",
-            b.name
-        )));
+        return Err(Refused(
+            "the servo's board states no overcurrent trip (CALIB oc_trip_ma reads 0): before R is measured a burst is priced blocked at the trip, so part A cannot be priced".into(),
+        ));
     }
-    let edges = b.burst_edges.ok_or_else(|| {
-        Refused(format!(
-            "the board's description ({}) holds no bridge edge lags (burst_edges): a burst cannot be read",
-            b.name
-        ))
-    })?;
+    let edges = b
+        .stage_1("the bridge's edge lags are unknown, so a burst cannot be read")?
+        .burst_edges;
     let bridge_min_ticks = b.bridge_min_ticks.ok_or_else(|| {
-        Refused(format!(
-            "the board's description ({}) states no bridge_min_ticks: part B starts at the bridge's shortest pulse",
-            b.name
-        ))
+        Refused(
+            "the servo's board states no bridge_min_ticks (CALIB reads 0): part B starts at the bridge's shortest pulse".into(),
+        )
     })?;
     // check_user holds a speed row and the travel
     let speed = np
@@ -1170,10 +1165,6 @@ fn keep_bursts(
     Ok(())
 }
 
-fn est(value: f64, unit: &str, source: &str) -> Value {
-    json!({"value": value, "lo": null, "hi": null, "unit": unit, "source": source})
-}
-
 fn rise_json(r: &Rise) -> Value {
     json!({"r_ohm": r.r_ohm, "l_h": r.l_h, "tau_s": r.tau_s, "v0_v": r.v0_v, "pairs": r.pairs,
            "resid_rms_v": r.resid_rms_v(), "resid_v": r.resid_v})
@@ -1328,14 +1319,15 @@ pub async fn probe<P: Pipe>(rig: &mut Rig<'_, P>, i: &ProbeInputs<'_>) -> Result
 /// each named so nothing takes it for the stored one.
 pub fn estimates(pooled: Option<&Rise>, r_price: Option<f64>) -> Map<String, Value> {
     let mut m = Map::new();
+    let fit = Scatter::Once(pooled.map_or(1, |p| p.pairs));
     if let Some(p) = pooled {
         let src = "part A's period-pair fit with an intercept over the bursts not first after a sign change and not set aside (a first window current over 12 % off its sign and level's others), nominal scales, the rotor free: planning grade, never a set field nor a rules input";
-        m.insert("r_plan_free_ohm".into(), est(p.r_ohm, "ohm", src));
-        m.insert("l_plan_free_h".into(), est(p.l_h, "H", src));
-        m.insert("tau_plan_free_s".into(), est(p.tau_s, "s", src));
+        m.insert("r_plan_free_ohm".into(), estimate(p.r_ohm, fit, "ohm", src));
+        m.insert("l_plan_free_h".into(), estimate(p.l_h, fit, "H", src));
+        m.insert("tau_plan_free_s".into(), estimate(p.tau_s, fit, "s", src));
     }
     if let Some(r) = r_price {
-        m.insert("r_price_ohm".into(), est(r, "ohm", PRICE_WORDS));
+        m.insert("r_price_ohm".into(), estimate(r, fit, "ohm", PRICE_WORDS));
     }
     m
 }
@@ -1488,6 +1480,8 @@ mod tests {
         let id = Id::new(1);
         let addr = field(&d, "drive_polarity").expect("field").addr;
         let stored = block_on(c.read(id, addr, 1)).expect("read")[0] != 0;
+        let before = block_on(crate::state::read(&mut c, id, &d)).expect("state");
+        assert!(!before.unsaved, "the seed is saved");
         let (stop, clock) = (AtomicBool::new(false), || 0.0);
         let mut sink = MemSink::default();
         let mut ledger = Ledger {
@@ -1525,6 +1519,10 @@ mod tests {
         );
         assert_eq!(block_on(c.read(id, addr, 1)).expect("read"), [stored as u8]);
         assert!(exit.torque_off && !exit.rebooted);
+        // every field back, 0 differences; the write left the unsaved bit
+        let after = block_on(crate::state::read(&mut c, id, &d)).expect("state");
+        assert_eq!(after.hash(&d), before.hash(&d), "{exit}");
+        assert!(after.unsaved, "{exit}");
     }
 
     /// Before any R a burst is priced at the most current the board's trip,

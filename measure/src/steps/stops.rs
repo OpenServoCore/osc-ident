@@ -44,8 +44,8 @@ use super::probe::{self, FromRest, NOT_METAL};
 use super::seek::{self, Act, SEATS_A_STOP, Seek, SeekCfg, WRONG_WAY_COUNTS, toward};
 use super::shunt::{self, AFTER_READS, Arm, Shunted};
 use super::{
-    Check, Ended, Halt, Rig, Verdict, interrupted, mean_u16, mode_value, read_u8, read_u16, rest,
-    write,
+    Check, Ended, Halt, Rig, Scatter, Verdict, estimate, interrupted, mean_u16, mode_value,
+    read_u8, read_u16, rest, write,
 };
 use crate::Board;
 use crate::capture::burst::{self, CHANS_DIFF};
@@ -246,24 +246,13 @@ pub fn seated_scales(
     counts_per_a: f64,
     terminal_counts_per_v: f64,
 ) -> Result<Scales, Refused> {
-    let missing = |what: &str| {
-        Refused(format!(
-            "the board's description ({}) holds no {what}: a seated burst cannot be read",
-            b.name
-        ))
-    };
-    let edges = b
-        .burst_edges
-        .ok_or_else(|| missing("bridge edge lags (burst_edges)"))?;
+    let c = b.stage_1("a seated burst cannot be read")?;
+    let edges = c.burst_edges;
     Ok(Scales {
         counts_per_a,
         terminal_counts_per_v,
-        terminal_offset_counts: b
-            .terminal_offset_counts
-            .ok_or_else(|| missing("terminal offset (terminal_offset_counts)"))?,
-        window_scale: b
-            .window_scale
-            .ok_or_else(|| missing("window scale (window_scale)"))?,
+        terminal_offset_counts: c.terminal_offset_counts,
+        window_scale: c.window_scale,
         lags: Lags {
             on: edges.on_ticks,
             tap_on: edges.tap_on_ticks,
@@ -381,7 +370,7 @@ async fn before<P: Pipe>(rig: &mut Rig<'_, P>, i: &StopsInputs<'_>) -> Result<Be
     let faults = read_u8_raw(rig, "fault_flags").await?;
     if faults != 0 {
         return Err(Refused(format!(
-            "a fault is latched (fault_flags {faults:#04x}): `osc status` names it"
+            "a fault is latched (fault_flags {faults:#04x}): `osc-bus status` names it"
         )));
     }
     let stored = state
@@ -397,18 +386,16 @@ async fn before<P: Pipe>(rig: &mut Rig<'_, P>, i: &StopsInputs<'_>) -> Result<Be
     }
     let b = i.board;
     if !(b.oc_trip_ma.is_finite() && b.oc_trip_ma > 0.0) {
-        return Err(Refused(format!(
-            "the board's description ({}) states no overcurrent trip: a burst cannot be priced",
-            b.name
-        )));
+        return Err(Refused(
+            "the servo's board states no overcurrent trip (CALIB oc_trip_ma reads 0): a burst cannot be priced".into(),
+        ));
     }
     let sense = rest::Sense::of(&state, rig.d)?;
     let scales = seated_scales(b, sense.counts_per_a(), sense.terminal_counts_per_v())?;
     let bridge_min_ticks = b.bridge_min_ticks.ok_or_else(|| {
-        Refused(format!(
-            "the board's description ({}) states no bridge_min_ticks: the seat duty cannot be checked against the bridge's shortest pulse",
-            b.name
-        ))
+        Refused(
+            "the servo's board states no bridge_min_ticks (CALIB reads 0): the seat duty cannot be checked against the bridge's shortest pulse".into(),
+        )
     })?;
     let speed = np
         .speed_row()
@@ -1428,8 +1415,14 @@ fn spread_json(s: Option<Spread>, scale: f64) -> Value {
     })
 }
 
-fn est(value: f64, unit: &str, source: &str) -> Value {
-    json!({"value": value, "lo": null, "hi": null, "unit": unit, "source": source})
+/// A pooled median as an estimate: the bursts' sd and count.
+fn est(s: &Spread, unit: &str, source: &str) -> Value {
+    estimate(
+        s.median,
+        Scatter::of(s.sd_share * s.median, s.n),
+        unit,
+        source,
+    )
 }
 
 /// Keep every poll in [`POLLS`].
@@ -1628,19 +1621,19 @@ fn result_json(
     let src = "seated bursts from rest at both stops, 25 % and 40 % of the rail into the stop, the period-pair fit with no intercept per burst on the nominal scales and the board's edge lags, volts over the board's terminal offset and R and L over its window scale (notebooks stage 1 terminal-chain and sample-timing), the first of each group and any whose first window current is over 12 % off its group's others set aside, then any whose own R reads over 8 % under the median R of the run's kept bursts at its level, both stops together (two passes, the median taken again), the median over the kept";
     let mut estimates = Map::new();
     if let Some(r) = read.r(all) {
-        estimates.insert("r_seated_ohm".into(), est(r.median, "ohm", src));
+        estimates.insert("r_seated_ohm".into(), est(&r, "ohm", src));
     }
     if let Some(r) = read.r25(all) {
         estimates.insert(
             "r_seated_25c_ohm".into(),
-            est(r.median, "ohm", "the seated R per burst through copper's slope (the kernel's ALPHA_Q26) from the board NTC read before its seat's bursts, the median"),
+            est(&r, "ohm", "the seated R per burst through copper's slope (the kernel's ALPHA_Q26) from the board NTC read before its seat's bursts, the median"),
         );
     }
     if let Some(l) = read.l(all) {
-        estimates.insert("l_seated_h".into(), est(l.median, "H", src));
+        estimates.insert("l_seated_h".into(), est(&l, "H", src));
     }
     if let Some(t) = read.tau(all) {
-        estimates.insert("tau_seated_s".into(), est(t.median, "s", src));
+        estimates.insert("tau_seated_s".into(), est(&t, "s", src));
     }
     let c = &b.cfg;
     json!({
@@ -1892,8 +1885,7 @@ mod tests {
         let np: Nameplate =
             serde_json::from_str(include_str!("../../testdata/mg90-d/nameplate.json"))
                 .expect("nameplate");
-        let board: Board =
-            serde_json::from_str(include_str!("../../boards/osc-dev-v006.json")).expect("board");
+        let board: Board = crate::steps::testkit::board();
         let thermal: ThermalInputs =
             serde_json::from_str(include_str!("../../testdata/mg90-d/thermal.json"))
                 .expect("thermal");
@@ -2351,6 +2343,7 @@ mod tests {
             block_on(c.read(ID, addr(&d, "drive_polarity"), 1)).expect("read"),
             [r.stored as u8]
         );
+        crate::steps::testkit::fields_back(&mut c, &d, true, &e.exit.to_string());
         let lines = e.lines.join("\n");
         assert!(
             lines.contains("written volatile") && lines.contains("puts the stored"),
@@ -2365,8 +2358,7 @@ mod tests {
         let np: Nameplate =
             serde_json::from_str(include_str!("../../testdata/mg90-d/nameplate.json"))
                 .expect("nameplate");
-        let board: Board =
-            serde_json::from_str(include_str!("../../boards/osc-dev-v006.json")).expect("board");
+        let board: Board = crate::steps::testkit::board();
         let thermal: ThermalInputs =
             serde_json::from_str(include_str!("../../testdata/mg90-d/thermal.json"))
                 .expect("thermal");

@@ -37,8 +37,8 @@ use super::drive::{self, Deadmen, Drive, End, priced_s};
 use super::probe::FromRest;
 use super::stops::{self, FromProbe};
 use super::{
-    Check, Ended, Halt, Rig, Taken, Verdict, interrupted, keep_all, mode_value, read_u16, rest,
-    seek, write,
+    Check, Ended, Halt, Rig, Scatter, Taken, Verdict, estimate, interrupted, keep_all, mode_value,
+    read_u16, rest, seek, write,
 };
 use crate::Board;
 use crate::capture::meta;
@@ -47,8 +47,7 @@ use crate::capture::tel::{self, Line, StreamCfg};
 use crate::envelope::{Envelope, Facts, HeatModel, Kind, Price, Resistance, Rung};
 use crate::fit::median;
 use crate::fit::window::{
-    self as term, Method, Onset, Scales, Segment, Settle, Window, WindowError, acceptance,
-    field_q016,
+    self as term, Method, Onset, Scales, Segment, Window, WindowError, acceptance, field_q016,
 };
 use crate::guard::{self, Ledger, Way};
 use crate::inputs::{Inputs, Measured, Quantity, Source, ThermalInputs};
@@ -398,24 +397,9 @@ pub fn scales(
     pwm_arr: u16,
     v_window_min_ticks: u16,
 ) -> Result<Scales, Refused> {
-    let edges = board.burst_edges.ok_or_else(|| {
-        Refused(format!(
-            "the board's description ({}) holds no bridge edge lags (burst_edges): the onsets cannot be read",
-            board.name
-        ))
-    })?;
-    let w = board.window_read.as_ref().ok_or_else(|| {
-        Refused(format!(
-            "the board's description ({}) holds no crest read (window_read): the onsets cannot be read",
-            board.name
-        ))
-    })?;
-    let terminal_offset_counts = board.terminal_offset_counts.ok_or_else(|| {
-        Refused(format!(
-            "the board's description ({}) holds no terminal offset (terminal_offset_counts): the onsets cannot be read",
-            board.name
-        ))
-    })?;
+    let c = board.stage_1("the onsets cannot be read")?;
+    let (edges, w, terminal_offset_counts) =
+        (c.burst_edges, c.window_read, c.terminal_offset_counts);
     Ok(Scales {
         counts_per_a: sense.counts_per_a(),
         terminal_counts_per_v: sense.terminal_counts_per_v(),
@@ -427,10 +411,7 @@ pub fn scales(
         lag_off_ticks: edges.off_ticks,
         r_brake_ohm: w.r_brake_ohm,
         v_window_min_ticks,
-        settle: Settle {
-            start_ticks: w.settle_start_ticks,
-            q15: w.settle_q15.clone(),
-        },
+        settle: board.settle.clone(),
     })
 }
 
@@ -445,6 +426,8 @@ pub fn r_q12(
         value,
         lo: None,
         hi: None,
+        sd: None,
+        n: None,
         unit: unit.into(),
         source: Source::default(),
     };
@@ -621,7 +604,7 @@ async fn before<P: Pipe>(rig: &mut Rig<'_, P>, i: &WindowInputs<'_>) -> Result<B
         .unwrap_or(0);
     if faults != 0 {
         return Err(Refused(format!(
-            "a fault is latched (fault_flags {faults:#04x}): `osc status` names it"
+            "a fault is latched (fault_flags {faults:#04x}): `osc-bus status` names it"
         )));
     }
     let stored = state
@@ -1118,11 +1101,17 @@ fn result_json(
     let s = &b.scales;
     let w = judged.and_then(|j| j.window.as_ref().ok());
     let mut estimates = Map::new();
-    if let Some(w) = w {
+    if let (Some(w), Some(j)) = (w, judged) {
+        let gated = j.onsets.iter().filter(|o| o.ok).count();
         estimates.insert(
             "g_window_ms".into(),
-            json!({"value": w.g_over_mean_s * 1e3, "lo": null, "hi": null, "unit": "mS",
-                   "source": "open-loop onsets from rest, the window-term notebook's fit on the nominal scales, the board's terminal offset and its edge lags: g plus the crest sample's lateness past the window's middle, the term over the period's mean"}),
+            estimate(
+                w.g_over_mean_s * 1e3,
+                w.g_sd_s
+                    .map_or(Scatter::Once(gated), |sd| Scatter::of(sd * 1e3, gated)),
+                "mS",
+                "open-loop onsets from rest, the window-term notebook's fit on the nominal scales, the board's terminal offset and its edge lags: g plus the crest sample's lateness past the window's middle, the term over the period's mean; its sd the bootstrap sd of g over the gated onsets",
+            ),
         );
     }
     let fit = w.map_or(Value::Null, |w| {
@@ -1394,6 +1383,7 @@ mod tests {
         log: Log,
         c: Client<Spy>,
         sink: MemSink,
+        before: crate::state::State,
     }
 
     /// The step on the simulated servo resting at `pos`, which runs no
@@ -1403,6 +1393,7 @@ mod tests {
         let d = descriptor();
         let (mut c, log) = testkit::servo(pos, on_sent);
         block_on(c.write(ID, addr(&d, "g_window_q016"), &1178u16.to_le_bytes())).expect("g");
+        let before = block_on(crate::state::read(&mut c, ID, &d)).expect("state");
         log.borrow_mut().clear();
         let stored = block_on(c.read(ID, addr(&d, "drive_polarity"), 1)).expect("read")[0] != 0;
         let (np, board, thermal) = (testkit::nameplate(), testkit::board(), testkit::thermal());
@@ -1434,7 +1425,13 @@ mod tests {
                 },
             ))
         };
-        Ran { out, log, c, sink }
+        Ran {
+            out,
+            log,
+            c,
+            sink,
+            before,
+        }
     }
 
     fn plain(d: &Descriptor, name: &str, data: &[u8]) -> Sent {
@@ -1528,6 +1525,7 @@ mod tests {
             1178u16.to_le_bytes()
         );
         assert!(e.exit.torque_off && torque_off(&mut r.c), "{}", e.exit);
+        testkit::as_it_was(&mut r.c, &d, &r.before, true, &e.exit.to_string());
         assert!(r.sink.read(RESULT).is_ok(), "the result is kept");
         let res = w.result.as_ref().expect("result");
         assert_eq!(res["g_window_q016"]["stored"], 1178);

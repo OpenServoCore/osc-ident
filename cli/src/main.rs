@@ -66,17 +66,16 @@ enum Cmd {
     /// Measured inputs, the servo profile and a policy to a set file. Touches no servo.
     Rules {
         /// The inputs folder: measured.json, nameplate.json (the profile, either
-        /// version), policy.json and, where measured, thermal.json, shelf.json,
+        /// version), policy.json, board.json (the board's facts step 0 read
+        /// off the servo) and, where measured, thermal.json, shelf.json,
         /// pos_lut.json, wide-codes.json.
         #[arg(long)]
         inputs: PathBuf,
         /// A policy file other than the folder's.
         #[arg(long)]
         policy: Option<PathBuf>,
-        /// The board's description; the dev board's if omitted.
-        #[arg(long)]
-        board: Option<PathBuf>,
-        /// The set's pair name; `<servo>__<board>` if omitted.
+        /// The set's pair name; `<profile>__<servo>` if omitted, the servo
+        /// as the inputs folder's board.json names it.
         #[arg(long)]
         pair: Option<String>,
         #[arg(long, default_value = "set.json")]
@@ -87,7 +86,7 @@ enum Cmd {
         #[arg(long)]
         set: PathBuf,
     },
-    /// The servo's position table: state, stops, nonzero calibration points, grade. Writes nothing.
+    /// The servo's position table: state, stops, nonzero calibration points, local gains. Writes nothing.
     Table {
         /// The table and its report as JSON.
         #[arg(long)]
@@ -158,7 +157,9 @@ enum Cmd {
     /// The whole identification: the steps through the spins into a run folder, then, every step
     /// accepted, the gather into its `inputs/` and the tune into its `tune/`; on the set the tune
     /// accepts, the cruise step for the friction line, the gather again into `final/inputs/` and
-    /// the final set installed volatile and checked in `final/`. Never saves.
+    /// the final set installed volatile and checked in `final/`; a final check refused on rest
+    /// error alone goes on down the tune's tries on that friction line, into `tune/tries/`.
+    /// Never saves.
     Run {
         /// The servo profile, or a version 0 nameplate.json.
         #[arg(long, visible_alias = "profile")]
@@ -285,9 +286,6 @@ struct StepArgs {
     /// profile's heat model if omitted.
     #[arg(long)]
     thermal: Option<PathBuf>,
-    /// The board's description; the dev board's if omitted.
-    #[arg(long)]
-    board: Option<PathBuf>,
 }
 
 impl StepArgs {
@@ -296,7 +294,6 @@ impl StepArgs {
             self.nameplate.as_deref(),
             self.policy.as_deref(),
             self.thermal.as_deref(),
-            self.board.as_deref(),
         )
     }
 }
@@ -312,19 +309,13 @@ struct WriteArgs {
     table: Option<PathBuf>,
 }
 
-fn rules(
-    inputs: &Path,
-    policy: Option<&Path>,
-    board: Option<&Path>,
-    pair: Option<&str>,
-    out: &Path,
-) -> Result<()> {
-    let r = files::rules_inputs(inputs, policy, board)?;
+fn rules(inputs: &Path, policy: Option<&Path>, pair: Option<&str>, out: &Path) -> Result<()> {
+    let r = files::rules_inputs(inputs, policy)?;
     for n in &r.notes {
         eprintln!("{n}");
     }
     let pair = pair.map_or_else(
-        || format!("{}__{}", r.inputs.nameplate.name, r.inputs.board.name),
+        || format!("{}__{}", r.inputs.nameplate.name, r.servo),
         str::to_string,
     );
     let (file, notes) = set::from_rules(
@@ -343,6 +334,9 @@ fn rules(
         bail!("{} exists: a set is written to a new file", out.display());
     }
     std::fs::write(out, file.render()).with_context(|| format!("writing {}", out.display()))?;
+    for t in file.terms() {
+        println!("{t}");
+    }
     for n in &notes {
         println!("{n}");
     }
@@ -442,14 +436,28 @@ async fn check<P: Pipe>(
     Ok(checked.clean())
 }
 
-/// The servo's name in a run folder: its UID where the bus says it.
-async fn servo_name<P: Pipe>(c: &mut Client<P>, id: Id) -> String {
-    match mgmt::discover(c).await {
-        Ok(found) => match found.iter().find(|f| f.id == id) {
-            Some(f) => format!("{:?}", f.uid),
-            None => format!("id{}", id.as_byte()),
-        },
-        Err(_) => format!("id{}", id.as_byte()),
+/// The servo's name in a run folder: its chip id as the bus says it.
+/// Refused when the discovery fails or names no servo of `id`: the servo
+/// answered its id a moment ago, so something is already wrong.
+async fn servo_name<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<String> {
+    let found = mgmt::discover(c)
+        .await
+        .with_context(|| format!("the discovery of servo {} failed", id.as_byte()))?;
+    match found.iter().find(|f| f.id == id) {
+        Some(f) => Ok(format!("{:?}", f.uid)),
+        None => bail!(
+            "the discovery found no servo of id {} (ids: {}), though it answers a ping: no run folder without its chip id",
+            id.as_byte(),
+            if found.is_empty() {
+                "none".into()
+            } else {
+                found
+                    .iter()
+                    .map(|f| f.id.as_byte().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ),
     }
 }
 
@@ -472,7 +480,7 @@ async fn write_verb<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor, cmd: &Cm
         Cmd::Save { set, w, out } => {
             let file = files::set(set)?;
             let table = files::table_for(set, &file, w.table.as_deref())?;
-            let root = files::run_folder(out, &servo_name(c, id).await)?;
+            let root = files::run_folder(out, &servo_name(c, id).await?)?;
             let mut sink = DirSink { root };
             install::save(
                 c,
@@ -530,17 +538,10 @@ fn run(cli: &Cli) -> Result<bool> {
         Cmd::Rules {
             inputs,
             policy,
-            board,
             pair,
             out,
         } => {
-            rules(
-                inputs,
-                policy.as_deref(),
-                board.as_deref(),
-                pair.as_deref(),
-                out,
-            )?;
+            rules(inputs, policy.as_deref(), pair.as_deref(), out)?;
             Ok(true)
         }
         Cmd::Check { set } => block_on(async {
@@ -585,7 +586,7 @@ fn run(cli: &Cli) -> Result<bool> {
                 .context("installing the Ctrl-C handler")?;
             block_on(async {
                 let (mut c, d) = connect(&cli.baud, id).await?;
-                let servo = servo_name(&mut c, id).await;
+                let servo = servo_name(&mut c, id).await?;
                 let (lines, accepted, _) = match step {
                     StepName::Rest { .. } => {
                         steps::step_rest(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
@@ -672,7 +673,7 @@ fn run(cli: &Cli) -> Result<bool> {
                 .context("installing the Ctrl-C handler")?;
             block_on(async {
                 let (mut c, d) = connect(&cli.baud, id).await?;
-                let servo = servo_name(&mut c, id).await;
+                let servo = servo_name(&mut c, id).await?;
                 let (lines, accepted) = run::run(&mut c, id, &d, &a, &servo, &STOP).await?;
                 for l in &lines {
                     println!("{l}");
@@ -777,14 +778,13 @@ mod tests {
     #[test]
     fn a_version_1_profile_loads_with_its_policy() {
         let profile = testdata("profile.json");
-        let e = steps::StepInputs::load(Some(&profile), None, None, None)
+        let e = steps::StepInputs::load(Some(&profile), None, None)
             .err()
             .expect("refused");
         assert!(format!("{e:#}").contains("--policy"), "{e:#}");
         let v1 = steps::StepInputs::load(
             Some(&profile),
             Some(&testdata("policy-of-record.json")),
-            None,
             None,
         )
         .expect("loads");
@@ -795,10 +795,13 @@ mod tests {
             (a.run_v, a.derate_speed, a.derate_other, a.travel_deg),
             (b.run_v, b.derate_speed, b.derate_other, b.travel_deg)
         );
+        let volts = |s: Option<osc_measure::nameplate::Stall>| s.map(|s| (s.at_v, s.current_a));
         assert_eq!(
-            (a.speed_row(), a.stall_row()),
-            (b.speed_row(), b.stall_row())
+            (a.speed_row(), volts(a.stall_row())),
+            (b.speed_row(), volts(b.stall_row()))
         );
+        // the profile states the stall torque a yield torque is taken over
+        assert_eq!(a.stall_row().and_then(|s| s.torque_kg_cm), Some(1.8));
         assert!(v1.thermal.is_none(), "the profile states no heat model");
     }
 
@@ -808,9 +811,9 @@ mod tests {
     fn rules_on_the_record_inputs_checks_clean_against_the_set_of_record() {
         let dir = scratch("rules");
         let out = dir.join("set.json");
-        rules(&testdata(""), None, None, None, &out).expect("rules");
+        rules(&testdata(""), None, None, &out).expect("rules");
         assert!(
-            rules(&testdata(""), None, None, None, &out).is_err(),
+            rules(&testdata(""), None, None, &out).is_err(),
             "never writes over a set"
         );
 
@@ -868,12 +871,27 @@ mod tests {
         (c, descriptor_builtin().expect("descriptor"))
     }
 
+    /// A run folder is named by the chip id the discovery reads; with no
+    /// servo of the id in its roster, no folder is named at all.
+    #[test]
+    fn a_run_folder_takes_the_chip_id_or_is_refused() {
+        let (mut c, _) = fake(BaudRate::B1000000);
+        let name = block_on(servo_name(&mut c, Id::new(1))).expect("the chip id");
+        assert_eq!(name.len(), 32, "{name}");
+        assert!(name.chars().all(|ch| ch.is_ascii_hexdigit()), "{name}");
+        let e = block_on(servo_name(&mut c, Id::new(2))).expect_err("no servo 2");
+        assert!(
+            e.to_string()
+                .starts_with("the discovery found no servo of id 2 (ids: 1)"),
+            "{e}"
+        );
+    }
+
     fn inputs() -> steps::StepInputs {
         steps::StepInputs::load(
             Some(&testdata("nameplate.json")),
             None,
             Some(&testdata("thermal.json")),
-            None,
         )
         .expect("inputs")
     }
@@ -961,6 +979,61 @@ mod tests {
                 .any(|l| l.contains("torque_enable 0, read back 0")),
             "{lines:?}"
         );
+        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        let kept: osc_measure::board::Record =
+            serde_json::from_slice(&std::fs::read(root.join(files::BOARD)).expect("read"))
+                .expect("the board record");
+        let rec: osc_measure::board::Record =
+            serde_json::from_slice(&std::fs::read(testdata("board.json")).expect("read"))
+                .expect("the record's board");
+        assert_eq!(kept.servo, "uid");
+        assert_eq!(
+            kept.registers, rec.registers,
+            "step 0 kept what the servo publishes"
+        );
+        let _ = std::fs::remove_dir_all(out);
+    }
+
+    /// An image older than the board facts block (CALIB ntc_site reads 0)
+    /// is refused at step 0: `plan` says so and would not start, a step
+    /// makes no run folder and the servo stays torque off.
+    #[test]
+    fn an_image_without_board_facts_is_refused_at_step_0() {
+        let older = || {
+            let (mut c, d) = fake(BaudRate::B3000000);
+            c.pipe_mut()
+                .sim_mut()
+                .servo_table_mut(0, |t| t.calib.ntc_site.ntc_site = 0);
+            (c, d)
+        };
+        let (mut c, d) = older();
+        let (lines, starts) =
+            block_on(steps::plan(&mut c, Id::new(1), &d, &inputs())).expect("plan");
+        assert!(!starts);
+        assert!(
+            lines.iter().any(|l| l.starts_with("step 0")
+                && l.contains("REFUSED")
+                && l.contains(osc_measure::board::OLDER_IMAGE)),
+            "{lines:?}"
+        );
+        let (mut c, d) = older();
+        let out = scratch("step-older");
+        let e = block_on(steps::step_rest(
+            &mut c,
+            Id::new(1),
+            &d,
+            &inputs(),
+            &out,
+            "uid",
+            &AtomicBool::new(false),
+        ))
+        .expect_err("refused");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("step 0") && e.contains(osc_measure::board::OLDER_IMAGE),
+            "{e}"
+        );
+        assert!(!out.join("uid").exists(), "no run folder");
         assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
         let _ = std::fs::remove_dir_all(out);
     }
@@ -1075,7 +1148,7 @@ mod tests {
         assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
         let _ = std::fs::remove_dir_all(out);
 
-        let none = steps::StepInputs::load(None, None, None, None).expect("inputs");
+        let none = steps::StepInputs::load(None, None, None).expect("inputs");
         let dir = scratch("step-stops-none");
         let e = block_on(steps::step_stops(
             &mut c,
@@ -1127,7 +1200,7 @@ mod tests {
         assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
         let _ = std::fs::remove_dir_all(out);
 
-        let none = steps::StepInputs::load(None, None, None, None).expect("inputs");
+        let none = steps::StepInputs::load(None, None, None).expect("inputs");
         let dir = scratch("step-window-none");
         let e = block_on(steps::step_window(
             &mut c,
@@ -1187,7 +1260,7 @@ mod tests {
         assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
         let _ = std::fs::remove_dir_all(out);
 
-        let none = steps::StepInputs::load(None, None, None, None).expect("inputs");
+        let none = steps::StepInputs::load(None, None, None).expect("inputs");
         let dir = scratch("step-spins-none");
         let e = block_on(steps::step_spins(
             &mut c,
@@ -1241,7 +1314,7 @@ mod tests {
         assert!(!root.join("results/verify.json").exists());
         assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
 
-        let none = steps::StepInputs::load(None, None, None, None).expect("inputs");
+        let none = steps::StepInputs::load(None, None, None).expect("inputs");
         let e = block_on(steps::step_verify(
             &mut c,
             Id::new(1),
@@ -1269,7 +1342,7 @@ mod tests {
         v.as_object_mut().expect("object").remove("travel_deg");
         let p = dir.join("nameplate.json");
         std::fs::write(&p, serde_json::to_vec(&v).expect("json")).expect("write");
-        let e = steps::StepInputs::load(Some(&p), None, None, None)
+        let e = steps::StepInputs::load(Some(&p), None, None)
             .err()
             .expect("refused");
         let e = format!("{e:#}");
@@ -1279,7 +1352,7 @@ mod tests {
         );
 
         let (mut c, d) = fake(BaudRate::B3000000);
-        let none = steps::StepInputs::load(None, None, None, None).expect("inputs");
+        let none = steps::StepInputs::load(None, None, None).expect("inputs");
         let e = block_on(steps::step_probe(
             &mut c,
             Id::new(1),

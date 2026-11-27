@@ -1,24 +1,32 @@
 //! A profile and a tuning policy to the absolute values the rules and the
 //! steps read, with a line for each value saying what it was stated as and
 //! what it binds. The forms that need nothing measured resolve here; a
-//! form whose rule this tool does not have yet is refused, naming the fixed
-//! form to state instead, so a run never leaves a field out unannounced.
+//! rule form over what the run measures goes to the rules as it is stated,
+//! its line saying what the run sets it from. A value that cannot act is
+//! stored at the bound it is over, and its line says so.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::nameplate::{Nameplate, Stall};
-use crate::policy::Policy;
+use crate::nameplate::{GearClass, Nameplate, Stall};
+use crate::policy::{Policy, yield_torque};
 use crate::profile::{HeatModel, ServoProfile};
 use crate::tuning::{
     CurrentLimit, CurrentLoop, MoveSpeed, Observer, PotJump, SpeedCeiling, SpeedUp, StallRelease,
     StallSpeed, TuningPolicy, Yield,
 };
 
-/// The board's facts a policy value resolves from.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The board's facts a policy value resolves from, as the servo's CALIB
+/// names them.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(
+    feature = "tsify",
+    derive(tsify::Tsify),
+    tsify(missing_as_null, hashmap_as_object)
+)]
 pub struct BoardFacts {
     pub tick_hz: f64,
     /// The overcurrent detector's window, us.
+    #[serde(default)]
     pub oc_trip_us: Option<f64>,
 }
 
@@ -33,13 +41,34 @@ pub struct Resolved {
 
 /// What `inputs/resolved.json` holds.
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[cfg_attr(
+    feature = "tsify",
+    derive(tsify::Tsify),
+    tsify(missing_as_null, hashmap_as_object)
+)]
 pub struct Report {
     pub profile: Named,
     pub policy: Named,
     pub fields: Vec<Line>,
 }
 
+impl Report {
+    /// A line for each value stored at a bound: `field: what it gave and
+    /// where it is stored`.
+    pub fn clamps(&self) -> Vec<String> {
+        self.fields
+            .iter()
+            .filter_map(|l| Some(format!("{}: {}", l.field, l.clamp.as_ref()?)))
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[cfg_attr(
+    feature = "tsify",
+    derive(tsify::Tsify),
+    tsify(missing_as_null, hashmap_as_object)
+)]
 pub struct Named {
     pub key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,9 +76,14 @@ pub struct Named {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[cfg_attr(
+    feature = "tsify",
+    derive(tsify::Tsify),
+    tsify(missing_as_null, hashmap_as_object)
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Form {
-    /// A share or a time over another value the run knows.
+    /// A share, a multiple or a time over another value the run knows.
     Share,
     /// An absolute value: it ties the policy to one servo.
     Fixed,
@@ -60,6 +94,11 @@ pub enum Form {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[cfg_attr(
+    feature = "tsify",
+    derive(tsify::Tsify),
+    tsify(missing_as_null, hashmap_as_object, rename = "ResolvedValue")
+)]
 #[serde(untagged)]
 pub enum Value {
     Number(f64),
@@ -69,22 +108,26 @@ pub enum Value {
 
 /// One policy value as resolved.
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[cfg_attr(
+    feature = "tsify",
+    derive(tsify::Tsify),
+    tsify(missing_as_null, hashmap_as_object)
+)]
 pub struct Line {
     /// The policy's key.
     pub field: &'static str,
     pub form: Form,
+    #[cfg_attr(feature = "tsify", tsify(type = "ResolvedValue"))]
     pub value: Value,
     pub unit: &'static str,
     /// What the rules read it as.
     pub binds: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-}
-
-fn not_yet(field: &str, rule: &str, fixed: &str) -> String {
-    format!(
-        "This tool does not set {field} by its rule yet ({rule}), so the run would leave it as the servo holds it: state it fixed, as {fixed}"
-    )
+    /// Where the value cannot act: what it gave, the bound it is over, and
+    /// the value stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clamp: Option<String>,
 }
 
 struct Lines(Vec<Line>);
@@ -105,6 +148,7 @@ impl Lines {
             unit,
             binds,
             note: None,
+            clamp: None,
         });
     }
 
@@ -132,6 +176,24 @@ impl Lines {
             l.note = Some(note);
         }
     }
+
+    fn clamp(&mut self, clamp: String) {
+        if let Some(l) = self.0.last_mut() {
+            l.clamp = Some(clamp);
+        }
+    }
+}
+
+/// The move speed `v`, deg/s, at most the speed ceiling: over it the
+/// ceiling stops the move first.
+fn under_ceiling(l: &mut Lines, v: f64, ceiling: f64) -> f64 {
+    if v > ceiling {
+        l.clamp(format!(
+            "{v} deg/s is over the {ceiling} deg/s speed ceiling, where it cannot act: stored as {ceiling} deg/s"
+        ));
+        return ceiling;
+    }
+    v
 }
 
 /// The absolute inputs from `profile` and `policy`, each refused the
@@ -164,6 +226,7 @@ pub fn resolve(
             .iter()
             .map(|s| Stall {
                 at_v: s.at_v,
+                torque_kg_cm: s.torque_kg_cm,
                 current_a: s.current_a,
             })
             .collect(),
@@ -175,12 +238,13 @@ pub fn resolve(
         derate_other: Some(other),
     };
     nameplate.check_user()?;
-    let (Some(speed), Some(stall)) = (nameplate.speed_row(), nameplate.stall_row()) else {
-        unreachable!("Nameplate::check_user holds both rows")
+    let (Some(speed), Some(stall), Some(ceiling)) = (
+        nameplate.speed_row(),
+        nameplate.stall_row(),
+        nameplate.speed_ceiling_deg_s(),
+    ) else {
+        unreachable!("Nameplate::check_user holds both rows and the derate")
     };
-    // the order of rules::limits::speed_ceiling_deg_s, so a share resolves
-    // to the ceiling's own value
-    let ceiling = speed.per_deg / speed.seconds * num as f64 / den as f64;
 
     let mut out = Policy::default();
     let mut l = Lines(Vec::new());
@@ -203,53 +267,111 @@ pub fn resolve(
         "protection.current_limit",
         Form::Share,
         Value::Number(other),
-        "of the stated stall current",
+        "of the stall current, the stated volts over R",
         "nameplate.derate_other",
     );
+    let vr = format!(
+        "of the {} V rating over the identified R, set by the run",
+        stall.at_v
+    );
     l.note(match stall.current_a {
-        Some(a) => format!("of the {a} A stated at {} V", stall.at_v),
-        None => format!(
-            "of the {} V rating over the identified R, set by the run",
-            stall.at_v
-        ),
+        Some(a) => format!("{vr}; the {a} A the profile states there is reported beside it"),
+        None => vr,
     });
     match q.yield_ {
         Some(Yield::Ma(ma)) => {
-            out.yield_current_ma = Some(ma);
+            out.yield_ = Some(Yield::Ma(ma));
             l.number(
                 "protection.yield",
                 Form::Fixed,
                 Some(ma),
                 "mA",
-                "policy.yield_current_ma",
+                "policy.yield",
             );
         }
-        Some(Yield::TorqueKgCm(_)) => {
-            return Err(not_yet(
-                "protection.yield",
-                "a max yield torque over the stated stall torque, times the stated volts over R",
-                "{\"ma\": ...}",
-            ));
+        Some(Yield::TorqueKgCm(stated)) => {
+            let metal = profile.gear_class == Some(GearClass::Metal);
+            let torque = yield_torque(
+                metal,
+                stated,
+                q.plastic_torque_limit_kg_cm,
+                q.above_plastic_limit,
+            )
+            .map_err(|e| {
+                format!(
+                    "The yield current a stalled horn folds to cannot be set: {}",
+                    e.said()
+                )
+            })?;
+            out.yield_ = Some(Yield::TorqueKgCm(stated));
+            out.plastic_torque_limit_kg_cm = q.plastic_torque_limit_kg_cm;
+            out.above_plastic_limit = q.above_plastic_limit;
+            match torque {
+                None => {
+                    l.push(
+                        "protection.yield",
+                        Form::Share,
+                        Value::Text("the cap".into()),
+                        "",
+                        "policy.yield",
+                    );
+                    l.note("no yield torque on a metal train: the cap, no fold".into());
+                }
+                Some(t) => {
+                    let Some(row) = stall.torque_kg_cm else {
+                        return Err(format!(
+                            "The yield torque cannot be taken to a current: the profile states no stall torque at {} V, the stall row the run voltage picks; state it as stall torque_kg_cm",
+                            stall.at_v
+                        ));
+                    };
+                    l.number(
+                        "protection.yield",
+                        Form::Share,
+                        Some(t),
+                        "kg cm",
+                        "policy.yield",
+                    );
+                    let mut note = format!(
+                        "over the {row} kg cm stall torque at {} V, times {} V over the identified R, set by the run",
+                        stall.at_v, stall.at_v
+                    );
+                    if stated.is_none() {
+                        note = format!("the plastic torque limit, {note}");
+                    }
+                    if t / row >= other {
+                        note.push_str(&format!(
+                            "; at or over the current limit, {other} of the stall torque: the press never trips"
+                        ));
+                    }
+                    l.note(note);
+                }
+            }
         }
         None => {}
     }
     match q.stall_release {
         Some(StallRelease::Ma(ma)) => {
-            out.stall_release_ma = Some(ma);
+            out.stall_release = Some(StallRelease::Ma(ma));
             l.number(
                 "protection.stall_release",
                 Form::Fixed,
                 Some(ma),
                 "mA",
-                "policy.stall_release_ma",
+                "policy.stall_release",
             );
         }
-        Some(StallRelease::ShareOfYield(_)) => {
-            return Err(not_yet(
+        Some(StallRelease::ShareOfYield(s)) => {
+            out.stall_release = Some(StallRelease::ShareOfYield(s));
+            l.number(
                 "protection.stall_release",
-                "a share of the yield current as the kernel runs it",
-                "{\"ma\": ...}",
-            ));
+                Form::Share,
+                Some(s),
+                "of the yield current as the kernel runs it",
+                "policy.stall_release",
+            );
+            l.note(
+                "of the current limit while the yield current is the cap, set by the run".into(),
+            );
         }
         None => {}
     }
@@ -269,21 +391,25 @@ pub fn resolve(
     );
     match q.stall_speed {
         Some(StallSpeed::DegS(v)) => {
-            out.stall_omega_max_deg_s = Some(v);
+            out.stall_speed = Some(StallSpeed::DegS(v));
             l.number(
                 "protection.stall_speed",
                 Form::Fixed,
                 Some(v),
                 "deg/s",
-                "policy.stall_omega_max_deg_s",
+                "policy.stall_speed",
             );
         }
-        Some(StallSpeed::MultipleOfStillSpeed(_)) => {
-            return Err(not_yet(
+        Some(StallSpeed::MultipleOfStillSpeed(m)) => {
+            out.stall_speed = Some(StallSpeed::MultipleOfStillSpeed(m));
+            l.number(
                 "protection.stall_speed",
-                "a multiple of the largest observer speed over the check's still holds",
-                "{\"deg_s\": ...}",
-            ));
+                Form::Share,
+                Some(m),
+                "x the largest observer speed over the check's still holds",
+                "policy.stall_speed",
+            );
+            l.note("count/s, set by the run".into());
         }
         None => {}
     }
@@ -332,7 +458,6 @@ pub fn resolve(
     match m.move_speed {
         Some(MoveSpeed::ShareOfCeiling(s)) => {
             let v = s * ceiling;
-            out.velocity_limit_deg_s = Some(v);
             l.number(
                 "motion.move_speed",
                 Form::Share,
@@ -341,9 +466,9 @@ pub fn resolve(
                 "policy.velocity_limit_deg_s",
             );
             l.note(format!("{v} deg/s"));
+            out.velocity_limit_deg_s = Some(under_ceiling(&mut l, v, ceiling));
         }
         Some(MoveSpeed::DegS(v)) => {
-            out.velocity_limit_deg_s = Some(v);
             l.number(
                 "motion.move_speed",
                 Form::Fixed,
@@ -351,6 +476,7 @@ pub fn resolve(
                 "deg/s",
                 "policy.velocity_limit_deg_s",
             );
+            out.velocity_limit_deg_s = Some(under_ceiling(&mut l, v, ceiling));
         }
         None => {}
     }
@@ -407,41 +533,49 @@ pub fn resolve(
     let p = &policy.loops;
     match p.current_loop {
         Some(CurrentLoop::Hz(hz)) => {
-            out.current_loop_hz = Some(hz);
+            out.current_loop = Some(CurrentLoop::Hz(hz));
             l.number(
                 "loops.current_loop",
                 Form::Fixed,
                 Some(hz),
                 "Hz",
-                "policy.current_loop_hz",
+                "policy.current_loop",
             );
         }
-        Some(CurrentLoop::MultipleOfElectricalCorner(_)) => {
-            return Err(not_yet(
+        Some(CurrentLoop::MultipleOfElectricalCorner(m)) => {
+            out.current_loop = Some(CurrentLoop::MultipleOfElectricalCorner(m));
+            l.number(
                 "loops.current_loop",
-                "a multiple of the electrical corner R / (2 pi L)",
-                "{\"hz\": ...}",
-            ));
+                Form::Share,
+                Some(m),
+                "x the electrical corner R / (2 pi L)",
+                "policy.current_loop",
+            );
+            l.note("Hz, on the identified R and L, set by the run".into());
         }
         None => {}
     }
     match p.observer {
         Some(Observer::Hz(hz)) => {
-            out.observer_hz = Some(hz);
+            out.observer = Some(Observer::Hz(hz));
             l.number(
                 "loops.observer",
                 Form::Fixed,
                 Some(hz),
                 "Hz",
-                "policy.observer_hz",
+                "policy.observer",
             );
         }
-        Some(Observer::MultipleOfMechanicalCorner(_)) => {
-            return Err(not_yet(
+        Some(Observer::MultipleOfMechanicalCorner(m)) => {
+            out.observer = Some(Observer::MultipleOfMechanicalCorner(m));
+            l.number(
                 "loops.observer",
-                "a multiple of the mechanical corner Ke^2 / (2 pi J R)",
-                "{\"hz\": ...}",
-            ));
+                Form::Share,
+                Some(m),
+                "x the mechanical corner Ke^2 / (2 pi J R)",
+                "policy.observer",
+            );
+            l.note("Hz, on the identified Ke, J and R, set by the run".into());
         }
         None => {}
     }
@@ -494,21 +628,25 @@ pub fn resolve(
     let s = &policy.sensor;
     match s.pot_jump {
         Some(PotJump::Counts(n)) => {
-            out.sensor_delta_max_counts = Some(n);
+            out.pot_jump = Some(PotJump::Counts(n));
             l.number(
                 "sensor.pot_jump",
                 Form::Fixed,
                 Some(n),
                 "raw counts",
-                "policy.sensor_delta_max_counts",
+                "policy.pot_jump",
             );
         }
-        Some(PotJump::MultipleOfStep4(_)) => {
-            return Err(not_yet(
+        Some(PotJump::MultipleOfStep4(m)) => {
+            out.pot_jump = Some(PotJump::MultipleOfStep4(m));
+            l.number(
                 "sensor.pot_jump",
-                "a multiple of the worst run of 4 successive pot steps while driving",
-                "{\"counts\": ...}",
-            ));
+                Form::Share,
+                Some(m),
+                "x the worst run of 4 successive pot steps over the run's driven rows",
+                "policy.pot_jump",
+            );
+            l.note("raw counts, set by the run".into());
         }
         None => {}
     }
@@ -559,7 +697,7 @@ pub fn resolve(
             },
             policy: Named {
                 key: policy.key.clone(),
-                revision: None,
+                revision: Some(policy.revision),
             },
             fields: l.0,
         },

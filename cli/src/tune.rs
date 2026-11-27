@@ -13,8 +13,8 @@ use osc_client::descriptor::Descriptor;
 use osc_client::pipe::Pipe;
 use osc_client::{Client, Id};
 use osc_measure::build;
+use osc_measure::gather::POT_STEP4;
 use osc_measure::install::{self, Refused, STORED};
-use osc_measure::nameplate::Nameplate;
 use osc_measure::rules::{Fail, speed_loop};
 use osc_measure::set::{self, FromRules, SetFile, file_sha1};
 use osc_measure::sink::Sink;
@@ -31,19 +31,42 @@ fn unix_s() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// The set the rules give at the speed gain `kp`, and the measured file it
-/// was given with: the inputs' own, `speed_kp_verified` set to `kp`.
+/// The terms an accepted closed-loop check gives the final set: the still
+/// speed, and the pot statistic over the whole population, the worst of
+/// the gather's and the check's.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Checked {
+    pub still: Option<Value>,
+    pub step4: Option<Value>,
+}
+
+/// The set the rules give at the speed gain `kp`, the measured file it was
+/// given with (the inputs' own, `speed_kp_verified` set to `kp`, and
+/// `still_speed_cps` and `pot_step4_counts` to `checked`'s, an accepted
+/// check's terms, where given), and a line for each field the rules stored
+/// at a bound.
 pub(crate) fn set_at(
     r: &RulesInputs,
     measured: &Value,
     kp: f64,
+    checked: &Checked,
     pair: &str,
     d: &Descriptor,
-) -> Result<(SetFile, Vec<u8>)> {
+) -> Result<(SetFile, Vec<u8>, Vec<String>)> {
     let mut inputs = r.inputs.clone();
     inputs.measured.speed_kp_verified = Some(kp);
     let mut doc = measured.clone();
     doc["speed_kp_verified"] = kp.into();
+    if let Some(q) = &checked.still {
+        inputs.measured.still_speed_cps =
+            Some(serde_json::from_value(q.clone()).context("the check's still_speed_cps")?);
+        doc["still_speed_cps"] = q.clone();
+    }
+    if let Some(q) = &checked.step4 {
+        inputs.measured.pot_step4_counts =
+            Some(serde_json::from_value(q.clone()).context("the pot_step4_counts")?);
+        doc[POT_STEP4] = q.clone();
+    }
     let mut bytes = serde_json::to_vec_pretty(&doc)?;
     bytes.push(b'\n');
     let files: Vec<(String, String, String)> = r
@@ -51,9 +74,19 @@ pub(crate) fn set_at(
         .iter()
         .map(|(n, p, s)| {
             if n == "measured" {
+                let still = if checked.still.is_some() {
+                    ", still_speed_cps of the tune's check"
+                } else {
+                    ""
+                };
+                let step4 = if checked.step4.is_some() {
+                    ", pot_step4_counts with the tune's check"
+                } else {
+                    ""
+                };
                 (
                     n.clone(),
-                    format!("{p}, speed_kp_verified {kp}"),
+                    format!("{p}, speed_kp_verified {kp}{still}{step4}"),
                     file_sha1(&bytes),
                 )
             } else {
@@ -61,8 +94,9 @@ pub(crate) fn set_at(
             }
         })
         .collect();
+    let built = build(&inputs);
     let (file, _) = set::from_rules(
-        &build(&inputs),
+        &built,
         &FromRules {
             pair,
             nameplate: &inputs.nameplate,
@@ -73,11 +107,11 @@ pub(crate) fn set_at(
         },
         d,
     )?;
-    Ok((file, bytes))
+    Ok((file, bytes, built.clamps()))
 }
 
 /// One try as tune.json keeps it.
-fn try_json(n: u32, kp: f64, k0: f64, file: &SetFile, rest: Value) -> Value {
+pub(crate) fn try_json(n: u32, kp: f64, k0: f64, file: &SetFile, rest: Value) -> Value {
     let mut t = json!({
         "try": n + 1,
         "kp": kp,
@@ -90,6 +124,63 @@ fn try_json(n: u32, kp: f64, k0: f64, file: &SetFile, rest: Value) -> Value {
         t.extend(r);
     }
     t
+}
+
+/// A try's first line: its number, gain and set.
+pub(crate) fn try_head(n: u32, kp: f64, k0: f64, file: &SetFile) -> String {
+    format!(
+        "try {}: kp {kp:.4} (v_kp_q88 {}, {:.0}% of the starting gain), set {}",
+        n + 1,
+        file.value("v_kp_q88")
+            .map_or("none".into(), Value::to_string),
+        100.0 * kp / k0,
+        &file.hash()[..12]
+    )
+}
+
+/// A try's check as the tune scores it.
+pub(crate) struct Scored {
+    pub verdict: String,
+    pub failed: Vec<String>,
+    pub why: Option<String>,
+    pub worst: Value,
+}
+
+impl Scored {
+    pub(crate) fn of(ran: &Result<Verified, Refused>) -> Self {
+        match ran {
+            Err(e) => Scored {
+                verdict: "refused".into(),
+                failed: vec![],
+                why: Some(e.0.clone()),
+                worst: Value::Null,
+            },
+            Ok(v) => Scored {
+                verdict: v.ended.way.name().to_string(),
+                failed: tune::failed(&v.checks),
+                why: v.ended.why.clone(),
+                worst: v.result.as_ref().map_or(Value::Null, tune::worst),
+            },
+        }
+    }
+
+    /// "the check refused on rest error; worst ...".
+    pub(crate) fn said(&self) -> String {
+        format!(
+            "the check {}{}; {}",
+            self.verdict,
+            if self.failed.is_empty() {
+                String::new()
+            } else {
+                format!(" on {}", self.failed.join(", "))
+            },
+            if self.worst.is_null() {
+                "no move scored".into()
+            } else {
+                tune::worst_said(&self.worst)
+            }
+        )
+    }
 }
 
 /// `tune` into the run folder `out`: the lines it prints, and whether a
@@ -105,9 +196,7 @@ pub async fn tune<P: Pipe>(
     tries: u32,
     stop: &AtomicBool,
 ) -> Result<(Vec<String>, bool)> {
-    let check = async |rig: &mut Rig<'_, P>, np: &Nameplate| {
-        verify::verify(rig, &VerifyInputs { nameplate: np }).await
-    };
+    let check = async |rig: &mut Rig<'_, P>, i: &VerifyInputs<'_>| verify::verify(rig, i).await;
     tune_with(c, id, d, inputs, out, tries, stop, check).await
 }
 
@@ -125,15 +214,17 @@ async fn tune_with<P: Pipe, F>(
     mut check: F,
 ) -> Result<(Vec<String>, bool)>
 where
-    F: AsyncFnMut(&mut Rig<'_, P>, &Nameplate) -> Result<Verified, Refused>,
+    F: AsyncFnMut(&mut Rig<'_, P>, &VerifyInputs<'_>) -> Result<Verified, Refused>,
 {
     if tries == 0 {
         bail!("--tries is at least 1");
     }
-    let r = files::rules_inputs(inputs, None, None)?;
+    let r = files::rules_inputs(inputs, None)?;
     let measured: Value = serde_json::from_slice(&files::read(&inputs.join("measured.json"))?)
         .context("parsing measured.json")?;
-    let pair = format!("{}__{}", r.inputs.nameplate.name, r.inputs.board.name);
+    let pair = format!("{}__{}", r.inputs.nameplate.name, r.servo);
+    let holes = files::run_holes(&measured)
+        .with_context(|| format!("the pot holes of {}", inputs.display()))?;
     let no_gain = |e: Fail| {
         let why = match e {
             Fail::Missing(m) => format!("it reads {}, which is not there", m.input),
@@ -146,7 +237,7 @@ where
     };
     let k0 = speed_loop::starting_gain(&r.inputs).map_err(no_gain)?;
     let nominal = speed_loop::nominal_starting_gain(&r.inputs).map_err(no_gain)?;
-    let (first, _) = set_at(&r, &measured, k0, &pair, d)
+    let (first, _, clamps) = set_at(&r, &measured, k0, &Checked::default(), &pair, d)
         .with_context(|| format!("the rules on {} at the starting gain", inputs.display()))?;
     if out.exists() {
         bail!("{} exists: a tune runs into a new folder", out.display());
@@ -166,6 +257,11 @@ where
         q88(k0),
         q88(nominal)
     )];
+    lines.extend(clamps);
+    lines.push(format!(
+        "the check's pot steps leave out the samples inside a pot hole: {}",
+        holes.source
+    ));
     let mut steps = Vec::new();
     let stored = install::backup(c, id, d, &mut sink, &mut steps)
         .await
@@ -184,11 +280,13 @@ where
         }
         let kp = tune::gain(k0, n);
         let dir = format!("tries/{:02}", n + 1);
-        let prepared = set_at(&r, &measured, kp, &pair, d).and_then(|(file, bytes)| {
-            sink.write(&format!("{dir}/measured.json"), &bytes)?;
-            sink.write(&format!("{dir}/set.json"), file.render().as_bytes())?;
-            Ok(file)
-        });
+        let prepared = set_at(&r, &measured, kp, &Checked::default(), &pair, d).and_then(
+            |(file, bytes, _)| {
+                sink.write(&format!("{dir}/measured.json"), &bytes)?;
+                sink.write(&format!("{dir}/set.json"), file.render().as_bytes())?;
+                Ok(file)
+            },
+        );
         let file = match prepared {
             Ok(f) => f,
             Err(e) => {
@@ -196,14 +294,7 @@ where
                 break;
             }
         };
-        let head = format!(
-            "try {}: kp {kp:.4} (v_kp_q88 {}, {:.0}% of the starting gain), set {}",
-            n + 1,
-            file.value("v_kp_q88")
-                .map_or("none".into(), Value::to_string),
-            100.0 * kp / k0,
-            &file.hash()[..12]
-        );
+        let head = try_head(n, kp, k0, &file);
         let mut isteps = Vec::new();
         if let Err(e) = install::install(c, id, d, &file, points, &mut isteps).await {
             ended = format!("the install refused: {e}");
@@ -235,47 +326,29 @@ where
                 stop,
                 clock: &clock,
             };
-            check(&mut rig, np).await
+            check(
+                &mut rig,
+                &VerifyInputs {
+                    nameplate: np,
+                    holes: &holes,
+                },
+            )
+            .await
         };
-        let (verdict, failed, why, worst) = match &ran {
-            Err(e) => (
-                "refused".to_string(),
-                vec![],
-                Some(e.0.clone()),
-                json!(null),
-            ),
-            Ok(v) => (
-                v.ended.way.name().to_string(),
-                tune::failed(&v.checks),
-                v.ended.why.clone(),
-                v.result.as_ref().map_or(Value::Null, tune::worst),
-            ),
-        };
+        let s = Scored::of(&ran);
         let next = match &ran {
             Err(e) => Next::Stop(format!("the check refused before any write: {e}")),
-            Ok(_) => tune::next(&verdict, &failed, why.as_deref()),
+            Ok(_) => tune::next(&s.verdict, &s.failed, s.why.as_deref()),
         };
-        lines.push(format!(
-            "{head}: installed; the check {verdict}{}; {}",
-            if failed.is_empty() {
-                String::new()
-            } else {
-                format!(" on {}", failed.join(", "))
-            },
-            if worst.is_null() {
-                "no move scored".into()
-            } else {
-                tune::worst_said(&worst)
-            }
-        ));
+        lines.push(format!("{head}: installed; {}", s.said()));
         lines.extend(isteps.iter().map(|s| format!("  {s}")));
         kept.push(try_json(
             n,
             kp,
             k0,
             &file,
-            json!({"install": "installed", "verdict": verdict, "failed_on": failed,
-                   "why": why, "worst": worst, "check": format!("{dir}/{}", verify::RESULT),
+            json!({"install": "installed", "verdict": s.verdict, "failed_on": s.failed,
+                   "why": s.why, "worst": s.worst, "check": format!("{dir}/{}", verify::RESULT),
                    "next": match &next { Next::Accept => "accept", Next::Lower => "lower", Next::Stop(_) => "stop" }}),
         ));
         match next {
@@ -540,7 +613,7 @@ mod tests {
     }
 
     /// [`servo`] with its saved baud `saved`, the bus then moved to 3M
-    /// volatile, as `osc baud 3000000` does after a FACTORY.
+    /// volatile, as `osc-bus baud 3000000` does after a FACTORY.
     fn servo_at(saved: BaudRate, hook: Hook) -> (Client<Spy>, Log) {
         let mut inner = FakePipe::new(saved, &[1]);
         inner.seed_calibrated(0);
@@ -703,7 +776,7 @@ mod tests {
         script: Vec<(Way, Vec<&'static str>)>,
     ) -> Result<(Vec<String>, bool)> {
         let mut at = 0;
-        let check = async |rig: &mut Rig<'_, Spy>, _: &Nameplate| {
+        let check = async |rig: &mut Rig<'_, Spy>, _: &VerifyInputs<'_>| {
             let (way, failed) = script[at.min(script.len() - 1)].clone();
             at += 1;
             verified(rig, way, &failed)
@@ -889,6 +962,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A field the rules store at a bound is said in the tune's lines,
+    /// under the starting gain: a move speed at the ceiling in deg/s lands
+    /// a count over the ceiling, which rounds down.
+    #[test]
+    fn a_field_stored_at_a_bound_is_said_in_the_tunes_lines() {
+        let dir = scratch("tune-clamp");
+        let inputs = dir.join("inputs");
+        std::fs::create_dir_all(&inputs).expect("mkdir");
+        for f in [
+            "measured.json",
+            "shelf.json",
+            "nameplate.json",
+            "thermal.json",
+            "pos_lut.json",
+            "wide-codes.json",
+            "board.json",
+        ] {
+            std::fs::copy(testdata(&format!("mg90-d/{f}")), inputs.join(f)).expect("copy");
+        }
+        let mut policy = json_at(&testdata("mg90-d/policy.json"));
+        policy["velocity_limit_deg_s"] = 400.0.into();
+        std::fs::write(inputs.join("policy.json"), policy.to_string()).expect("policy");
+        let (mut c, _) = servo(Box::new(|_, _| {}));
+        let out = dir.join("run");
+        let (lines, accepted) =
+            run_scripted_on(&mut c, &inputs, &out, 1, vec![(Way::Done, vec![])]).expect("runs");
+        assert!(accepted, "{lines:?}");
+        assert!(lines[0].starts_with("starting gain: "), "{lines:?}");
+        assert_eq!(
+            lines[1],
+            "velocity_limit_cps: the move speed gives 8051 count/s, over speed_ceiling_cps 8050, where it cannot act: stored as 8050"
+        );
+        let set = files::set(&out.join("set.json")).expect("set");
+        assert_eq!(set.value("velocity_limit_cps"), Some(&8050.into()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A fault latched under the first enable is no score: the tune stops
     /// after that try, refused, and the servo is put back.
     #[test]
@@ -1030,6 +1140,7 @@ mod tests {
         // the bench servo's run gathered: its nominal scales move protections
         let run_dir = dir.join("bench-run");
         std::fs::create_dir_all(run_dir.join("results")).expect("mkdir");
+        files::step_0(&run_dir);
         for f in ["rest", "probe", "stops", "window", "spins"] {
             std::fs::copy(
                 testdata(&format!("gather/{f}.json")),

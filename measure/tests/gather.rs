@@ -12,7 +12,7 @@ use osc_measure::gather::{self, RunResults, StepResult};
 use osc_measure::inputs::{Measured, ThermalInputs, Tuning};
 use osc_measure::rules::speed_loop;
 use osc_measure::set::{self, FromRules, TableFile};
-use osc_measure::{Board, Inputs, Nameplate, Outcome, Policy, build};
+use osc_measure::{Inputs, Nameplate, Outcome, Policy, build};
 use serde_json::Value;
 
 fn result(name: &str) -> StepResult {
@@ -52,7 +52,7 @@ fn nameplate() -> Nameplate {
 
 fn inputs_of(measured: Measured) -> Inputs {
     Inputs {
-        board: load::<Board>("boards/osc-dev-v006.json"),
+        board: common::board(),
         measured,
         nameplate: nameplate(),
         policy: load::<Policy>("testdata/mg90-d/policy.json"),
@@ -382,6 +382,163 @@ fn the_r_band_is_built_from_the_spreads_the_stops_step_read() {
     assert_eq!((lo, hi), (None, None));
 }
 
+/// Each gathered term carries one sd over the repeats it was taken over
+/// and their count, `n` alone where nothing repeated, or neither where it
+/// is the board's nominal value; its line says the same. The sign is the
+/// probe's agreeing pairs, the table step's scale one fit, a straight
+/// table's scale nominal, and the spin line's sd reaches the friction
+/// terms.
+#[test]
+fn each_term_carries_its_sd_and_n_or_is_nominal() {
+    let g = gather::gather(&run(), &nameplate()).expect("gathers");
+    let m = &g.measured;
+    let sd_n = |k: &str| (m[k]["sd"].as_f64(), m[k]["n"].as_u64());
+    let (sd, n) = sd_n("r_ohm");
+    assert_eq!(n, Some(20), "the kept seated bursts");
+    assert!((sd.unwrap() - 0.06452027964411844 * 4.187787930981532).abs() < 1e-12);
+    let (sd, n) = sd_n("l_mh");
+    assert_eq!(n, Some(20));
+    assert!((sd.unwrap() - 0.04775454999848808 * 0.8534002319061124).abs() < 1e-9);
+    assert_eq!(sd_n("ke_v_s_per_rad").1, Some(12), "the gated coasts");
+    assert_eq!(sd_n("j_kg_m2").1, Some(6), "the run-ups");
+    assert_eq!(sd_n("g_window_ms").1, Some(105), "the gated onsets");
+    assert_eq!(sd_n("r_board_c").1, Some(4), "the seats");
+    assert_eq!(sd_n("pot_rest_sd_counts"), (None, Some(20000)), "one hold");
+    for k in [
+        "current_counts_per_a",
+        "terminal_counts_per_v",
+        "rail_counts_per_v",
+        "rail_offset_counts",
+    ] {
+        assert_eq!(sd_n(k), (None, None), "{k} is nominal");
+        assert!(m[k].get("n").is_some_and(Value::is_null), "{k}: n null");
+        assert!(m[k].get("sd").is_some_and(Value::is_null), "{k}: sd null");
+    }
+    assert_eq!(m["stops"]["n"], 2, "the seats a stop");
+    assert_eq!(
+        sd_n("drive_polarity"),
+        (None, Some(2)),
+        "the pulse pairs that agree"
+    );
+    assert!(m["drive_polarity"].get("sd").is_some_and(Value::is_null));
+    let t = &m["table"];
+    assert!(
+        t.get("sd").is_some_and(Value::is_null) && t.get("n").is_some_and(Value::is_null),
+        "a straight table's scale is nominal, the stated travel's: {t}"
+    );
+    let mut r = run();
+    r.table = Some(result("table"));
+    let tabled = gather::gather(&r, &nameplate()).expect("gathers");
+    let t = &tabled.measured["table"];
+    assert!(
+        t.get("sd").is_some_and(Value::is_null) && t["n"] == 1,
+        "the table step's scale is one fit: {t}"
+    );
+    assert!(
+        tabled.lines.iter().any(
+            |l| l.starts_with("table from the table step, ") && l.contains(" counts/deg n 1 (")
+        ),
+        "{:?}",
+        tabled.lines
+    );
+    let r = RunResults {
+        spins: Some(edited("spins", |v| {
+            v["estimates"]["friction_coulomb_ma"]["sd"] = 1.25.into();
+            v["estimates"]["friction_viscous_ma_s_per_rad"]["sd"] = 0.002.into();
+        })),
+        ..run()
+    };
+    let spun = gather::gather(&r, &nameplate()).expect("gathers");
+    for (k, sd) in [
+        ("cruise_coulomb_ma", 1.25),
+        ("cruise_viscous_ma_s_per_rad", 0.002),
+    ] {
+        let q = &spun.measured[k];
+        assert_eq!(
+            (q["sd"].as_f64(), q["n"].as_u64()),
+            (Some(sd), Some(6)),
+            "{k}: the spin line's standard error over its means"
+        );
+    }
+    let line = |k: &str| {
+        g.lines
+            .iter()
+            .find(|l| l.starts_with(&format!("{k} ")))
+            .unwrap_or_else(|| panic!("{k} line"))
+            .clone()
+    };
+    assert!(
+        line("r_ohm").starts_with("r_ohm 4.1878 ohm +/- 0.2702, n 20: "),
+        "{}",
+        line("r_ohm")
+    );
+    assert!(line("current_counts_per_a").contains("counts/A nominal: "));
+    assert!(line("pot_rest_sd_counts").contains("counts n 20000: "));
+    assert!(line("stops").contains("+/- 1.4142 / 1.0607, n 2: "));
+    assert!(line("drive_polarity").starts_with("drive_polarity on n 2: "));
+    assert!(
+        line("table").starts_with("table straight, ")
+            && line("table").contains(" counts/deg nominal: ")
+    );
+    let measured: Measured = serde_json::from_str(&gather::render(m)).expect("loads");
+    let ke = measured.ke_v_s_per_rad.expect("ke");
+    assert_eq!((ke.n, ke.sd.is_some()), (Some(12), true));
+}
+
+/// A derived field's spread is half its band over its value: the rules
+/// on the gathered inputs give each field bound from a banded input its
+/// `spread_pct`, and the set's lines say it, `nominal` with no band.
+#[test]
+fn a_set_field_carries_its_spread_as_a_share_of_its_value() {
+    let g = gather::gather(&run(), &nameplate()).expect("gathers");
+    let measured: Measured = serde_json::from_str(&gather::render(&g.measured)).expect("loads");
+    let cpd = measured.table.as_ref().unwrap().counts_per_deg;
+    let table = TableFile::parse(&gather::render(&g.table)).expect("table");
+    let mut inputs = inputs_of(measured);
+    inputs.measured.speed_kp_verified = Some(speed_loop::starting_gain(&inputs).expect("gain"));
+    let (file, _) = set::from_rules(
+        &build(&inputs),
+        &FromRules {
+            pair: "mg90-d__osc-dev-v006",
+            nameplate: &inputs.nameplate,
+            counts_per_deg: Some(cpd),
+            table: Some(&table),
+            slots: None,
+            files: &[],
+        },
+        &descriptor(),
+    )
+    .expect("a set");
+    let doc: Value = serde_json::from_str(&file.render()).expect("json");
+    let f = &doc["fields"]["r_q12"];
+    let band = (
+        f["band"][0].as_i64().unwrap(),
+        f["band"][1].as_i64().unwrap(),
+    );
+    let v = f["value"].as_i64().unwrap();
+    let want = (5000.0 * (band.1 - band.0) as f64 / v as f64).round() / 100.0;
+    assert_eq!(f["spread_pct"].as_f64(), Some(want), "{f}");
+    assert!(want > 0.0);
+    assert!(doc["fields"]["oc_trip_counts"].get("spread_pct").is_none());
+    let terms = file.terms();
+    let said = |k: &str| {
+        terms
+            .iter()
+            .find(|l| l.starts_with(&format!("{k} ")))
+            .unwrap_or_else(|| panic!("{k}"))
+            .clone()
+    };
+    assert_eq!(
+        said("r_q12"),
+        format!("r_q12 {v} vcounts/ccount +/- {want:.2} %")
+    );
+    assert!(
+        said("oc_trip_counts").ends_with(" nominal"),
+        "{}",
+        said("oc_trip_counts")
+    );
+}
+
 /// The friction line is the cruise step's where the run holds it
 /// accepted, a line saying so; else the spins', a line saying why and
 /// that the spin line reads high at low speed. A cruise on another sense
@@ -551,4 +708,199 @@ fn a_table_step_on_other_stops_or_refused_is_refused() {
     r.table = Some(edited("table", |v| v["verdict"] = "refused".into()));
     let e = gather::gather(&r, &nameplate()).expect_err("refused");
     assert!(e.0.contains("run the table step again"), "{e}");
+}
+
+/// The profile's cross-checks equal a hand computation on the bench
+/// servo's results: the travel the ripple scale measured, the free speed
+/// V / Ke through the gear ratio at each no-load row, V / seated R at each
+/// stall row, each beside the profile's value with the difference in %,
+/// the run voltage's row marked, and nothing judged.
+#[test]
+fn the_cross_checks_equal_a_hand_computation() {
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs();
+    let num = |v: &Value| v.as_f64().unwrap_or_else(|| panic!("{v}"));
+    let mut r = run();
+    r.table = Some(result("table"));
+    let g = gather::gather(&r, &nameplate()).expect("gathers");
+    let c = &g.cross_checks;
+    assert_eq!(
+        c.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["travel", "free_speed", "stall_current"]
+    );
+    assert!(!gather::render(c).contains("verdict"), "{c}");
+
+    let travel = (3729.0 - 107.0) / 19.435025359344024;
+    let stated = 184.3328808989794;
+    let t = &c["travel"];
+    assert!(close(num(&t["run"]["value"]), travel), "{t}");
+    assert_eq!(t["run"]["unit"], "deg");
+    assert_eq!(
+        (t["run"]["sd"].clone(), t["run"]["n"].clone()),
+        (Value::Null, 1.into())
+    );
+    assert_eq!(t["run"]["source"]["file"], "results/table.json");
+    assert_eq!(num(&t["stated"]["value"]), stated);
+    assert!(close(
+        num(&t["difference_pct"]),
+        100.0 * (travel - stated) / stated
+    ));
+
+    let (ke, ke_sd, ke_lo, ke_hi) = (
+        0.0011590992521478365,
+        7.2624436404701304e-06,
+        0.0011518368085073664,
+        0.0011663616957883066,
+    );
+    let gear = 308.0533;
+    let free = c["free_speed"].as_array().expect("rows");
+    assert_eq!(free.len(), 2);
+    for (row, (v, deg_s, binds)) in free.iter().zip([(4.8, 600.0, true), (6.0, 750.0, false)]) {
+        let k = v * 180.0 / (std::f64::consts::PI * gear);
+        let w = k / ke;
+        let q = &row["run"];
+        assert_eq!(
+            (num(&row["at_v"]), row["binds"].as_bool()),
+            (v, Some(binds))
+        );
+        assert!(close(num(&q["value"]), w), "{row}");
+        assert!(close(num(&q["sd"]), w * ke_sd / ke), "{row}");
+        assert!(close(num(&q["lo"]), k / ke_hi) && close(num(&q["hi"]), k / ke_lo));
+        assert_eq!(
+            (q["n"].as_u64(), q["unit"].as_str()),
+            (Some(12), Some("deg/s"))
+        );
+        assert_eq!(q["source"]["file"], "results/spins.json");
+        assert!(close(num(&row["stated"]["value"]), deg_s));
+        assert!(close(
+            num(&row["difference_pct"]),
+            100.0 * (w - deg_s) / deg_s
+        ));
+    }
+
+    let (r_ohm, r_sd) = (4.187787930981532, 0.2701972483971926);
+    let half = (4.224129621497565 - 4.038807310729814) / 2.0;
+    let stall = c["stall_current"].as_array().expect("rows");
+    assert_eq!(stall.len(), 2);
+    for (row, (v, binds)) in stall.iter().zip([(4.8, true), (6.0, false)]) {
+        let a = v / r_ohm;
+        let q = &row["run"];
+        assert_eq!(
+            (num(&row["at_v"]), row["binds"].as_bool()),
+            (v, Some(binds))
+        );
+        assert!(close(num(&q["value"]), a), "{row}");
+        assert!(close(num(&q["sd"]), a * r_sd / r_ohm), "{row}");
+        assert!(close(num(&q["lo"]), v / (r_ohm + half)));
+        assert!(close(num(&q["hi"]), v / (r_ohm - half)));
+        assert_eq!((q["n"].as_u64(), q["unit"].as_str()), (Some(20), Some("A")));
+        assert_eq!(q["source"]["file"], "results/stops.json");
+        assert!(
+            row["stated"].is_null() && row["difference_pct"].is_null(),
+            "{row}"
+        );
+    }
+
+    let said: Vec<&String> = g
+        .lines
+        .iter()
+        .filter(|l| l.starts_with("cross-check "))
+        .collect();
+    assert_eq!(said.len(), 5, "{said:?}");
+    assert_eq!(
+        said[0],
+        &format!(
+            "cross-check travel: run 186.3646 deg n 1; profile 184.3329 deg; {:+.2} %",
+            100.0 * (travel - stated) / stated
+        )
+    );
+    assert!(said[1].starts_with(
+        "cross-check free speed at 4.8 V, V / Ke (the row the run voltage binds): run 770.2246 deg/s +/- 4.8259, n 12; profile 600.0000 deg/s; +28.37 %"
+    ));
+    assert_eq!(
+        said[3],
+        "cross-check stall current at 4.8 V, V / R (the row the run voltage binds): run 1.1462 A +/- 0.0740, n 20; profile states none"
+    );
+}
+
+/// A stall current the profile states is the cross-check's stated value
+/// beside the stated volts over the seated R; without the table or the
+/// spins step the run's side is none, its line saying why.
+#[test]
+fn the_cross_checks_say_what_the_run_and_the_profile_lack() {
+    let mut np = nameplate();
+    for s in &mut np.stall {
+        s.current_a = Some(0.9);
+    }
+    let mut r = run();
+    r.spins = None;
+    let g = gather::gather(&r, &np).expect("gathers");
+    let c = &g.cross_checks;
+    let a = 4.8 / 4.187787930981532;
+    let row = &c["stall_current"][0];
+    assert_eq!(row["stated"]["value"], 0.9);
+    assert!((row["difference_pct"].as_f64().unwrap() - 100.0 * (a - 0.9) / 0.9).abs() < 1e-9);
+    assert!(c["travel"]["run"].is_null() && c["travel"]["difference_pct"].is_null());
+    assert_eq!(c["travel"]["stated"]["value"], np.travel_deg.unwrap());
+    for row in c["free_speed"].as_array().unwrap() {
+        assert!(
+            row["run"].is_null() && row["difference_pct"].is_null(),
+            "{row}"
+        );
+        assert!(row["stated"]["value"].is_number());
+    }
+    let text = g.lines.join("\n");
+    for want in [
+        "cross-check travel: run none, the run holds no results/table.json; profile 184.3329 deg",
+        "cross-check free speed at 6 V, V / Ke: run none, the run holds no results/spins.json; profile 750.0000 deg/s",
+        "cross-check stall current at 4.8 V, V / R (the row the run voltage binds): run 1.1462 A +/- 0.0740, n 20; profile 0.9000 A; +27.35 %",
+    ] {
+        assert!(text.contains(want), "{want}\n{text}");
+    }
+}
+
+/// The worst 4-step pot run is the larger of the spins' and the table's,
+/// named by its result; with neither the term is missing and said, and the
+/// still-shaft speed is left to the tune.
+#[test]
+fn the_pot_step_run_is_the_larger_of_the_driven_steps() {
+    let step4 = |v: f64| {
+        move |d: &mut Value| {
+            d["estimates"]["pot_step4_counts"] =
+                serde_json::json!({"value": v, "sd": null, "n": 12, "unit": "raw counts"});
+        }
+    };
+    let g = gather::gather(&run(), &nameplate()).expect("gathers");
+    assert!(g.measured.get("pot_step4_counts").is_none());
+    let said = |g: &gather::Gathered, start: &str| g.lines.iter().any(|l| l.starts_with(start));
+    assert!(said(
+        &g,
+        "pot_step4_counts: missing, neither results/spins.json nor"
+    ));
+    assert!(said(
+        &g,
+        "still_speed_cps: not gathered, the tune's accepted check gives it"
+    ));
+
+    let mut r = run();
+    r.spins = Some(edited("spins", step4(13.0)));
+    r.table = Some(edited("table", step4(15.0)));
+    let g = gather::gather(&r, &nameplate()).expect("gathers");
+    let q = &g.measured["pot_step4_counts"];
+    assert_eq!(
+        (q["value"].as_f64(), q["n"].as_u64()),
+        (Some(15.0), Some(12))
+    );
+    assert_eq!(q["source"]["file"], "results/table.json");
+    assert!(said(
+        &g,
+        "pot_step4_counts 15.0000 raw counts n 12: results/table.json"
+    ));
+    r.spins = Some(edited("spins", step4(17.0)));
+    let g = gather::gather(&r, &nameplate()).expect("gathers");
+    assert_eq!(
+        g.measured["pot_step4_counts"]["source"]["file"],
+        "results/spins.json"
+    );
+    let m: Measured = serde_json::from_value(g.measured).expect("loads");
+    assert_eq!(m.pot_step4_counts.map(|q| q.value), Some(17.0));
 }

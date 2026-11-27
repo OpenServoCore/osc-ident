@@ -6,7 +6,8 @@ use serde::Deserialize;
 use crate::{Board, Nameplate, Policy};
 
 /// A value with its band, its unit and where it came from. A rule is
-/// evaluated again at each end of every banded input it reads.
+/// evaluated again at each end of every banded input it reads. `sd` is one
+/// sd over the `n` repeats it was taken over; `n` none is a nominal value.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Quantity {
     pub value: f64,
@@ -14,6 +15,10 @@ pub struct Quantity {
     pub lo: Option<f64>,
     #[serde(default)]
     pub hi: Option<f64>,
+    #[serde(default)]
+    pub sd: Option<f64>,
+    #[serde(default)]
+    pub n: Option<u32>,
     pub unit: String,
     pub source: Source,
 }
@@ -105,6 +110,12 @@ pub struct Measured {
     /// The speed gain a closed-loop check settled on, at or under the
     /// starting gain the rules give (`rules::speed_loop::starting_kp`).
     pub speed_kp_verified: Option<f64>,
+    /// The largest |omega_hat| over the still holds of a closed-loop check,
+    /// count/s ([`crate::screens::still_speed_cps`]).
+    pub still_speed_cps: Option<Quantity>,
+    /// The worst level 4 successive RAIL-period pot steps all pass over the
+    /// run's driven rows, raw counts ([`crate::screens::step_run`]).
+    pub pot_step4_counts: Option<Quantity>,
 }
 
 /// The winding model, entered by the user: each node's time constant and

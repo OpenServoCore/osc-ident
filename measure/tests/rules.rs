@@ -1,14 +1,16 @@
 //! The rules against the mg90-d set of record, fed the notebooks' results
 //! of record (`testdata/mg90-d`, each value with its source file's sha1),
-//! the dev board's description, and the record's thermal values as user
+//! the board facts the bench servo publishes, and the record's thermal values as user
 //! inputs.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use osc_measure::board;
 use osc_measure::inputs::{Measured, ShelfRecord, ThermalInputs, Tuning};
+use osc_measure::policy::{CurrentLoop, Observer, PolicyFile, PotJump, StallRelease, Yield};
 use osc_measure::rules::{Kind, rules};
-use osc_measure::{Board, Inputs, Missing, Nameplate, Outcome, Policy, build};
+use osc_measure::{Inputs, Missing, Nameplate, Outcome, Policy, build};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -25,7 +27,9 @@ fn inputs() -> Inputs {
     let mut measured: Measured = load("testdata/mg90-d/measured.json");
     measured.shelf = Some(load::<ShelfRecord>("testdata/mg90-d/shelf.json"));
     Inputs {
-        board: load::<Board>("boards/osc-dev-v006.json"),
+        board: load::<board::Record>("testdata/mg90-d/board.json")
+            .board()
+            .expect("the board"),
         measured,
         nameplate: load::<Nameplate>("testdata/mg90-d/nameplate.json"),
         policy: load::<Policy>("testdata/mg90-d/policy.json"),
@@ -137,30 +141,141 @@ fn bands_reproduce() {
     assert_eq!(same, 24);
 }
 
+fn clamp(set: &osc_measure::Set, field: &str) -> String {
+    match set.get(field) {
+        Some(Outcome::Bound(e)) => e
+            .clamp
+            .clone()
+            .unwrap_or_else(|| panic!("{field}: no clamp")),
+        other => panic!("{field}: {other:?}"),
+    }
+}
+
+/// A value its storage cannot hold is refused, never stored at the end of
+/// the width: a gain past it would be another loop.
 #[test]
-fn a_value_that_does_not_fit_is_refused_never_clamped() {
+fn a_value_its_storage_cannot_hold_is_refused() {
     let mut i = inputs();
-    i.policy.current_loop_hz = Some(1e6);
+    i.policy.current_loop = Some(CurrentLoop::Hz(1e6));
     let set = build(&i);
     assert!(refused(&set, "i_kp_q88").contains("does not fit its 0..65535"));
-
-    // Fits its u16 storage, over the firmware's own speed cap.
-    let mut i = inputs();
-    for row in &mut i.nameplate.no_load {
-        row.seconds /= 5.0;
-    }
-    let set = build(&i);
-    assert!(refused(&set, "speed_ceiling_cps").contains("does not fit its 0..32767"));
-
-    let mut i = inputs();
-    i.policy.velocity_limit_deg_s = Some(500.0);
-    assert!(refused(&build(&i), "velocity_limit_cps").contains("over speed_ceiling_cps 8050"));
 
     let mut i = inputs();
     if let Some(q) = i.measured.r_board_c.as_mut() {
         q.value = f64::NAN;
     }
     assert!(refused(&build(&i), "r_q12").contains("which no field holds"));
+}
+
+/// A value past the firmware's own bound on the field (`Format::within`)
+/// is stored at that bound, and the set says what the rule gave: a speed
+/// ceiling over the trajectory's speed cap.
+#[test]
+fn a_value_past_the_firmwares_bound_is_stored_at_it_and_said() {
+    let mut i = inputs();
+    for row in &mut i.nameplate.no_load {
+        row.seconds /= 5.0;
+    }
+    let set = build(&i);
+    assert_eq!(bound(&set, "speed_ceiling_cps"), 32767);
+    let c = clamp(&set, "speed_ceiling_cps");
+    assert!(
+        c.starts_with("speed_ceiling.nameplate gives 40253.")
+            && c.ends_with("past the firmware's 0..32767: stored as 32767"),
+        "{c}"
+    );
+    assert!(set.clamps()[0].starts_with("speed_ceiling_cps: speed_ceiling.nameplate gives"));
+    // the move speed is under the stored ceiling: nothing else moves
+    assert_eq!(set.clamps().len(), 1, "{:?}", set.clamps());
+    assert!(build(&inputs()).clamps().is_empty());
+}
+
+/// A move speed over the speed ceiling cannot act: it is stored at the
+/// ceiling, and said.
+#[test]
+fn a_move_speed_over_the_ceiling_is_stored_at_the_ceiling() {
+    let mut i = inputs();
+    i.policy.velocity_limit_deg_s = Some(500.0);
+    let set = build(&i);
+    assert_eq!(bound(&set, "speed_ceiling_cps"), 8050);
+    assert_eq!(bound(&set, "velocity_limit_cps"), 8050);
+    assert_eq!(
+        clamp(&set, "velocity_limit_cps"),
+        "the move speed gives 10063 count/s, over speed_ceiling_cps 8050, where it cannot act: stored as 8050"
+    );
+    // At the ceiling in deg/s it lands one count over: the ceiling, a
+    // derated cap, rounds down, the move speed to the nearest.
+    let mut i = inputs();
+    i.policy.velocity_limit_deg_s = Some(400.0);
+    let set = build(&i);
+    assert_eq!(bound(&set, "velocity_limit_cps"), 8050);
+    assert_eq!(
+        set.clamps(),
+        [
+            "velocity_limit_cps: the move speed gives 8051 count/s, over speed_ceiling_cps 8050, where it cannot act: stored as 8050"
+        ]
+    );
+    i.policy.velocity_limit_deg_s = Some(399.9);
+    assert!(build(&i).clamps().is_empty());
+}
+
+/// A current limit over the board's overcurrent trip cannot act, since the
+/// trip fires first: it is stored at the trip, its band too, and the press
+/// fold's release is then judged against the limit as stored.
+#[test]
+fn a_current_limit_over_the_board_trip_is_stored_at_the_trip() {
+    let set = build(&inputs());
+    assert_eq!(bound(&set, "current_limit_counts"), 1043);
+    let mut i = inputs();
+    i.board.oc_trip_ma = 800.0;
+    let set = build(&i);
+    let trip = bound(&set, "oc_trip_counts");
+    assert_eq!(trip, 908);
+    assert_eq!(bound(&set, "current_limit_counts"), trip);
+    let Some(Outcome::Bound(e)) = set.get("current_limit_counts") else {
+        panic!("bound")
+    };
+    assert!(
+        e.band.is_some_and(|(lo, hi)| lo <= hi && hi <= trip),
+        "{:?}",
+        e.band
+    );
+    assert_eq!(
+        clamp(&set, "current_limit_counts"),
+        "the derate gives 1043 ccounts, over the board's overcurrent trip oc_trip_counts 908, which fires before the limit folds: stored as 908"
+    );
+    // the yield current 0 reads as the cap: the cap the servo holds
+    i.policy.yield_ = Some(Yield::Ma(0.0));
+    i.policy.stall_release = Some(StallRelease::Ma(850.0));
+    let why = refused(&build(&i), "stall_release_counts");
+    assert!(why.contains("not under the yield current 908"), "{why}");
+}
+
+/// The current limit is the derate of the stated stall volts over the
+/// seated R: a stated stall current no longer binds it. The record states
+/// none, so its limit is the record's either way.
+#[test]
+fn a_stated_stall_current_does_not_bind_the_current_limit() {
+    let i = inputs();
+    assert!(i.nameplate.stall.iter().all(|s| s.current_a.is_none()));
+    let set = build(&i);
+    assert_eq!(bound(&set, "current_limit_counts"), 1043);
+    for a in [0.5, 2.0] {
+        let mut i = inputs();
+        for s in &mut i.nameplate.stall {
+            s.current_a = Some(a);
+        }
+        let set = build(&i);
+        assert_eq!(bound(&set, "current_limit_counts"), 1043, "{a} A");
+        let Some(Outcome::Bound(e)) = set.get("current_limit_counts") else {
+            panic!("bound")
+        };
+        assert!(e.inputs.contains(&"measured.r_ohm"), "{:?}", e.inputs);
+    }
+    let mut i = inputs();
+    i.measured.r_ohm = None;
+    i.nameplate.stall[0].current_a = Some(0.9);
+    assert_eq!(held(&build(&i), "current_limit_counts"), "measured.r_ohm");
 }
 
 #[test]
@@ -306,28 +421,86 @@ fn release_sits_under_the_yield_current() {
 
     for release in [350.0, 400.0] {
         let mut i = inputs();
-        i.policy.stall_release_ma = Some(release);
+        i.policy.stall_release = Some(StallRelease::Ma(release));
         assert!(
             refused(&build(&i), "stall_release_counts").contains("not under the yield current")
         );
     }
     // 0 reads as the cap.
     let mut i = inputs();
-    i.policy.yield_current_ma = Some(0.0);
-    i.policy.stall_release_ma = Some(400.0);
+    i.policy.yield_ = Some(Yield::Ma(0.0));
+    i.policy.stall_release = Some(StallRelease::Ma(400.0));
     assert_eq!(bound(&build(&i), "stall_release_counts"), 454);
 
     let mut i = inputs();
-    i.policy.yield_current_ma = None;
+    i.policy.yield_ = None;
     assert!(refused(&build(&i), "stall_release_counts").contains("not bound"));
 }
 
-/// A policy file written before the rename names the yield current
-/// `i_cont_ma`; it still reads.
+/// A policy file written before the forms names each of the six values by
+/// its unit, a bare number, and one before the rename names the yield
+/// current `i_cont_ma`; each still reads, as the fixed form. A form is one
+/// key of its two; anything else is refused naming both, as is a value
+/// stated both ways.
 #[test]
-fn a_policy_naming_the_old_key_still_reads() {
-    let p: Policy = serde_json::from_str(r#"{"i_cont_ma": 350.0}"#).expect("parses");
-    assert_eq!(p.yield_current_ma, Some(350.0));
+fn a_policy_naming_the_old_keys_still_reads() {
+    let read = |text: &str| {
+        serde_json::from_str::<PolicyFile>(text)
+            .map_err(|e| e.to_string())
+            .and_then(PolicyFile::policy)
+    };
+    assert_eq!(
+        read(r#"{"i_cont_ma": 350.0}"#).map(|p| p.yield_),
+        Ok(Some(Yield::Ma(350.0)))
+    );
+    let old = read(
+        r#"{"observer_hz": 15.0, "current_loop_hz": 1000, "yield_current_ma": 350.0,
+            "stall_release_ma": 126.0, "stall_omega_max_deg_s": 24.84,
+            "sensor_delta_max_counts": 64}"#,
+    )
+    .expect("reads");
+    let forms: Policy = serde_json::from_str(
+        r#"{"observer": {"hz": 15.0}, "current_loop": {"hz": 1000}, "yield": {"ma": 350.0},
+            "stall_release": {"ma": 126.0}, "stall_speed": {"deg_s": 24.84},
+            "pot_jump": {"counts": 64}}"#,
+    )
+    .expect("parses");
+    assert_eq!(old, forms);
+    assert_eq!(old.observer, Some(Observer::Hz(15.0)));
+    assert_eq!(old.pot_jump, Some(PotJump::Counts(64.0)));
+    let rules: Policy = serde_json::from_str(
+        r#"{"yield": {"torque_kg_cm": null}, "pot_jump": {"multiple_of_step4": 4}}"#,
+    )
+    .expect("parses");
+    assert_eq!(rules.yield_, Some(Yield::TorqueKgCm(None)));
+    assert_eq!(rules.pot_jump, Some(PotJump::MultipleOfStep4(4.0)));
+
+    for (text, said) in [
+        (
+            r#"{"current_loop": 1000.0}"#,
+            "expected one of {\"hz\": ...}, {\"multiple_of_electrical_corner\": ...}",
+        ),
+        (
+            r#"{"observer": {"hz": 15.0, "x": 1}}"#,
+            "a map of more keys than \"hz\": it is one of",
+        ),
+        (
+            r#"{"pot_jump": {"multiple_of_step2": 4}}"#,
+            "\"multiple_of_step2\": it is one of {\"counts\": ...}, {\"multiple_of_step4\": ...}",
+        ),
+        (
+            r#"{"yield": {"a": 1}}"#,
+            "\"a\": it is one of {\"ma\": ...}, {\"torque_kg_cm\": ...}",
+        ),
+        (r#"{"yield": {"ma": null}}"#, "\"ma\" with no value"),
+    ] {
+        let e = serde_json::from_str::<Policy>(text)
+            .expect_err(text)
+            .to_string();
+        assert!(e.contains(said), "{text}: {e}");
+    }
+    let e = read(r#"{"observer": {"hz": 15}, "observer_hz": 15}"#).expect_err("both ways");
+    assert!(e.starts_with("The policy states observer twice"), "{e}");
 }
 
 #[test]
