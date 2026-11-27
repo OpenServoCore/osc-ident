@@ -706,7 +706,7 @@ async fn before<P: Pipe>(rig: &mut Rig<'_, P>, i: &ProbeInputs<'_>) -> Result<Be
         )));
     }
     let thermal = i.thermal.ok_or_else(|| {
-        Refused("no thermal values entered (--thermal): the heat of a blocked shaft cannot be priced, so nothing drives".into())
+        Refused("no heat model (the profile's thermal): the heat of a blocked shaft cannot be priced, so nothing drives".into())
     })?;
     let line = tel::line(rig.c, rig.id).await?;
     line.admit(Layout::Raw)?;
@@ -1104,7 +1104,7 @@ async fn body<P: Pipe>(
     });
     let heat = match i.thermal {
         Some(t) => HeatModel::new(i.board, t, cfg.r_ohm, b.counts_per_a, b.tick_hz),
-        None => Err("no thermal values entered".into()),
+        None => Err("no heat model (the profile's thermal)".into()),
     };
     let env = std::mem::replace(
         &mut b.env,
@@ -1519,10 +1519,12 @@ mod tests {
         );
         assert_eq!(block_on(c.read(id, addr, 1)).expect("read"), [stored as u8]);
         assert!(exit.torque_off && !exit.rebooted);
-        // every field back, 0 differences; the write left the unsaved bit
+        // every field back, 0 differences; the write left the unsaved bit,
+        // which the command's end clears with a reboot
         let after = block_on(crate::state::read(&mut c, id, &d)).expect("state");
         assert_eq!(after.hash(&d), before.hash(&d), "{exit}");
         assert!(after.unsaved, "{exit}");
+        crate::steps::testkit::cleared(&mut c, &d, &before, &exit.to_string());
     }
 
     /// Before any R a burst is priced at the most current the board's trip,

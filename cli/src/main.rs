@@ -25,6 +25,7 @@ mod tune;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -35,10 +36,12 @@ use osc_client::pipe::Pipe;
 use osc_client::{BaudRate, Client, Error, Id, mgmt};
 use osc_measure::build;
 use osc_measure::install::{self, Step};
+use osc_measure::run::{At, Host, Store};
 use osc_measure::set::{self, FromRules};
 use serde_json::json;
 
-use crate::files::DirSink;
+use crate::files::Fs;
+use crate::steps::Load;
 
 /// The table layouts this tool knows, compiled from the checked-in export.
 const DESCRIPTORS: &[&str] = &[include_str!("../../../descriptors/osc-servo/0.1.json")];
@@ -66,9 +69,9 @@ enum Cmd {
     /// Measured inputs, the servo profile and a policy to a set file. Touches no servo.
     Rules {
         /// The inputs folder: measured.json, nameplate.json (the profile, either
-        /// version), policy.json, board.json (the board's facts step 0 read
-        /// off the servo) and, where measured, thermal.json, shelf.json,
-        /// pos_lut.json, wide-codes.json.
+        /// version; a version 0 nameplate with its thermal.json), policy.json,
+        /// board.json (the board's facts step 0 read off the servo) and, where
+        /// measured, shelf.json, pos_lut.json, wide-codes.json.
         #[arg(long)]
         inputs: PathBuf,
         /// A policy file other than the folder's.
@@ -129,12 +132,10 @@ enum Cmd {
         /// The run folder: `<out>/<servo uid>/<UTC time>/` of a `step stops` run.
         #[arg(long)]
         run: PathBuf,
-        /// The servo profile, or a version 0 nameplate.json.
+        /// The servo profile with its heat model, or a version 0
+        /// nameplate.json with the thermal.json beside it.
         #[arg(long, visible_alias = "profile")]
         nameplate: PathBuf,
-        /// The user's thermal values, copied into the inputs folder.
-        #[arg(long)]
-        thermal: Option<PathBuf>,
         /// The policy file: this tool has no built-in one.
         #[arg(long)]
         policy: PathBuf,
@@ -161,12 +162,10 @@ enum Cmd {
     /// error alone goes on down the tune's tries on that friction line, into `tune/tries/`.
     /// Never saves.
     Run {
-        /// The servo profile, or a version 0 nameplate.json.
+        /// The servo profile with its heat model, or a version 0
+        /// nameplate.json with the thermal.json beside it.
         #[arg(long, visible_alias = "profile")]
         nameplate: PathBuf,
-        /// The user's thermal values.
-        #[arg(long)]
-        thermal: PathBuf,
         /// The policy file.
         #[arg(long)]
         policy: PathBuf,
@@ -273,8 +272,10 @@ struct StepArgs {
     /// The servo profile (JSON, `osc.servo-profile/1`), or a version 0
     /// nameplate.json: the maker's sheet (gear class, operating voltage,
     /// no-load and stall rows), the counted gear ratio, the travel, the
-    /// count's sense, and the motor's brushes and rotor_segments
-    /// (commutator segments), counted on a teardown or stated by the maker.
+    /// count's sense, the motor's brushes and rotor_segments (commutator
+    /// segments), counted on a teardown or stated by the maker, and the
+    /// winding's heat model (a version 0 nameplate's thermal.json beside
+    /// it).
     #[arg(long, visible_alias = "profile")]
     nameplate: Option<PathBuf>,
     /// The tuning policy (JSON, `osc.tuning-policy/1`, or a version 0
@@ -282,25 +283,62 @@ struct StepArgs {
     /// version 0 nameplate carries them instead.
     #[arg(long)]
     policy: Option<PathBuf>,
-    /// The user's thermal values (JSON, the rules' thermal.json); the
-    /// profile's heat model if omitted.
-    #[arg(long)]
-    thermal: Option<PathBuf>,
 }
 
 impl StepArgs {
     fn load(&self) -> Result<steps::StepInputs> {
-        steps::StepInputs::load(
-            self.nameplate.as_deref(),
-            self.policy.as_deref(),
-            self.thermal.as_deref(),
-        )
+        steps::StepInputs::load(self.nameplate.as_deref(), self.policy.as_deref())
+    }
+}
+
+/// A step command's or a run's outcome with the lines of the reboot that
+/// clears the unsaved bit after it ([`steps::clear_unsaved`]): appended to
+/// its lines, or printed ahead of its refusal.
+fn ended<T>(
+    ran: Result<(Vec<String>, bool, T)>,
+    cleared: Result<Vec<String>>,
+) -> Result<(Vec<String>, bool, T)> {
+    match (ran, cleared) {
+        (Ok((mut lines, accepted, t)), Ok(more)) => {
+            lines.extend(more);
+            Ok((lines, accepted, t))
+        }
+        (Ok(_), Err(e)) => Err(e.context("the command ended, but the reboot to clear unsaved")),
+        (Err(e), Ok(more)) => {
+            for l in more {
+                println!("{l}");
+            }
+            Err(e)
+        }
+        (Err(e), Err(r)) => {
+            eprintln!("the reboot to clear unsaved: {r:#}");
+            Err(e)
+        }
     }
 }
 
 /// Set by Ctrl-C: a step reads it between rungs, so a running burst is
 /// never cut short.
 static STOP: AtomicBool = AtomicBool::new(false);
+
+/// The name a run's records carry.
+const TOOL: &str = concat!("osc-ident ", env!("CARGO_PKG_VERSION"));
+
+fn unix_s() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// The run's host: the file system, the system clock, `stop`.
+fn host<'a>(files: &'a mut dyn Store, stop: &'a AtomicBool) -> Host<'a> {
+    Host {
+        files,
+        clock: &unix_s,
+        stop,
+        tool: TOOL,
+    }
+}
 
 #[derive(clap::Args, Debug)]
 struct WriteArgs {
@@ -481,7 +519,10 @@ async fn write_verb<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor, cmd: &Cm
             let file = files::set(set)?;
             let table = files::table_for(set, &file, w.table.as_deref())?;
             let root = files::run_folder(out, &servo_name(c, id).await?)?;
-            let mut sink = DirSink { root };
+            let mut sink = At {
+                files: &mut Fs,
+                root,
+            };
             install::save(
                 c,
                 id,
@@ -587,42 +628,48 @@ fn run(cli: &Cli) -> Result<bool> {
             block_on(async {
                 let (mut c, d) = connect(&cli.baud, id).await?;
                 let servo = servo_name(&mut c, id).await?;
-                let (lines, accepted, _) = match step {
-                    StepName::Rest { .. } => {
-                        steps::step_rest(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
-                    }
-                    StepName::Probe { .. } => {
-                        steps::step_probe(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
-                    }
-                    StepName::Stops { .. } => {
-                        steps::step_stops(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
-                    }
-                    StepName::Table { .. } => {
-                        steps::step_table(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
-                    }
-                    StepName::Window { .. } => {
-                        steps::step_window(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
-                    }
-                    StepName::Spins { .. } => {
-                        steps::step_spins(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
-                    }
-                    StepName::Verify { .. } => {
-                        steps::step_verify(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
-                    }
-                    StepName::Cruise { run, .. } => {
-                        steps::step_cruise(
-                            &mut c,
-                            id,
-                            &d,
-                            &inputs,
-                            out,
-                            &servo,
-                            &STOP,
-                            run.as_deref(),
-                        )
-                        .await?
-                    }
-                };
+                let before = osc_measure::state::read(&mut c, id, &d).await?;
+                let ran = async {
+                    Ok::<_, anyhow::Error>(match step {
+                        StepName::Rest { .. } => {
+                            steps::step_rest(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                        }
+                        StepName::Probe { .. } => {
+                            steps::step_probe(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                        }
+                        StepName::Stops { .. } => {
+                            steps::step_stops(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                        }
+                        StepName::Table { .. } => {
+                            steps::step_table(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                        }
+                        StepName::Window { .. } => {
+                            steps::step_window(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                        }
+                        StepName::Spins { .. } => {
+                            steps::step_spins(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                        }
+                        StepName::Verify { .. } => {
+                            steps::step_verify(&mut c, id, &d, &inputs, out, &servo, &STOP).await?
+                        }
+                        StepName::Cruise { run, .. } => {
+                            steps::step_cruise(
+                                &mut c,
+                                id,
+                                &d,
+                                &inputs,
+                                out,
+                                &servo,
+                                &STOP,
+                                run.as_deref(),
+                            )
+                            .await?
+                        }
+                    })
+                }
+                .await;
+                let (lines, accepted, _) =
+                    ended(ran, steps::clear_unsaved(&mut c, id, &d, &before).await)?;
                 for l in &lines {
                     println!("{l}");
                 }
@@ -632,11 +679,10 @@ fn run(cli: &Cli) -> Result<bool> {
         Cmd::Gather {
             run,
             nameplate,
-            thermal,
             policy,
             out,
         } => {
-            for l in gather::gather(run, nameplate, thermal.as_deref(), policy, out)? {
+            for l in gather::gather(run, nameplate, policy, out)? {
                 println!("{l}");
             }
             Ok(true)
@@ -656,14 +702,12 @@ fn run(cli: &Cli) -> Result<bool> {
         }
         Cmd::Run {
             nameplate,
-            thermal,
             policy,
             out,
             tries,
         } => {
             let a = run::RunArgs {
                 nameplate,
-                thermal,
                 policy,
                 out,
                 tries: *tries,
@@ -674,7 +718,12 @@ fn run(cli: &Cli) -> Result<bool> {
             block_on(async {
                 let (mut c, d) = connect(&cli.baud, id).await?;
                 let servo = servo_name(&mut c, id).await?;
-                let (lines, accepted) = run::run(&mut c, id, &d, &a, &servo, &STOP).await?;
+                let before = osc_measure::state::read(&mut c, id, &d).await?;
+                let ran = run::run(&mut c, id, &d, &a, &servo, &STOP)
+                    .await
+                    .map(|(lines, accepted)| (lines, accepted, ()));
+                let (lines, accepted, ()) =
+                    ended(ran, steps::clear_unsaved(&mut c, id, &d, &before).await)?;
                 for l in &lines {
                     println!("{l}");
                 }
@@ -759,7 +808,7 @@ mod tests {
         assert_eq!(i.policy.as_deref(), Some(Path::new("q.json")));
         for verb in [
             vec!["gather", "--run", "r", "--policy", "q", "--out", "o"],
-            vec!["run", "--thermal", "t", "--policy", "q", "--out", "o"],
+            vec!["run", "--policy", "q", "--out", "o"],
         ] {
             let mut args = vec!["osc-ident"];
             args.extend(verb);
@@ -778,16 +827,12 @@ mod tests {
     #[test]
     fn a_version_1_profile_loads_with_its_policy() {
         let profile = testdata("profile.json");
-        let e = steps::StepInputs::load(Some(&profile), None, None)
+        let e = steps::StepInputs::load(Some(&profile), None)
             .err()
             .expect("refused");
         assert!(format!("{e:#}").contains("--policy"), "{e:#}");
-        let v1 = steps::StepInputs::load(
-            Some(&profile),
-            Some(&testdata("policy-of-record.json")),
-            None,
-        )
-        .expect("loads");
+        let v1 = steps::StepInputs::load(Some(&profile), Some(&testdata("policy-of-record.json")))
+            .expect("loads");
         let v0 = inputs();
         let (a, b) = (v1.nameplate.expect("v1"), v0.nameplate.expect("v0"));
         assert_eq!(a.name, "vorpal-mg90");
@@ -802,7 +847,24 @@ mod tests {
         );
         // the profile states the stall torque a yield torque is taken over
         assert_eq!(a.stall_row().and_then(|s| s.torque_kg_cm), Some(1.8));
-        assert!(v1.thermal.is_none(), "the profile states no heat model");
+        let heat = v1
+            .thermal
+            .expect("the profile states the record's heat model");
+        let value = |q: Option<osc_measure::Quantity>| q.map(|q| q.value);
+        assert_eq!(
+            [
+                value(heat.fast_tau_s),
+                value(heat.fast_gain_c_per_w),
+                value(heat.slow_tau_s),
+                value(heat.slow_gain_c_per_w)
+            ],
+            [
+                Some(2.3752191114749404),
+                Some(20.44571009950305),
+                Some(128.92),
+                Some(76.7616)
+            ]
+        );
     }
 
     /// `rules` on the mg90-d inputs writes a set that `check` reads as the
@@ -888,12 +950,7 @@ mod tests {
     }
 
     fn inputs() -> steps::StepInputs {
-        steps::StepInputs::load(
-            Some(&testdata("nameplate.json")),
-            None,
-            Some(&testdata("thermal.json")),
-        )
-        .expect("inputs")
+        steps::StepInputs::load(Some(&testdata("nameplate.json")), None).expect("inputs")
     }
 
     /// `plan` names steps 0 and 1 with the servo's numbers and the five
@@ -1085,6 +1142,8 @@ mod tests {
         c.pipe_mut().set_track(0, resting());
         let out = scratch("step-probe");
         let stop = AtomicBool::new(false);
+        let before = block_on(osc_measure::state::read(&mut c, Id::new(1), &d)).expect("state");
+        assert!(!before.unsaved, "the seed is saved");
         let (lines, accepted, root) = block_on(steps::step_probe(
             &mut c,
             Id::new(1),
@@ -1109,7 +1168,51 @@ mod tests {
         assert!(text.contains("torque_enable 0, read back 0"), "{text}");
         assert!(text.contains("end position"), "{text}");
         assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        // the probe's stored writes went back, 0 differences, but set the
+        // unsaved bit: the command's end reboots to clear it
+        let now = block_on(osc_measure::state::read(&mut c, Id::new(1), &d)).expect("state");
+        assert!(now.unsaved && now.hash(&d) == before.hash(&d), "{text}");
+        let more = block_on(steps::clear_unsaved(&mut c, Id::new(1), &d, &before)).expect("clears");
+        assert!(
+            more[0].starts_with("rebooted to clear unsaved: ")
+                && more[0].ends_with("now unsaved no, 0 differences"),
+            "{more:?}"
+        );
+        let now = block_on(osc_measure::state::read(&mut c, Id::new(1), &d)).expect("state");
+        assert!(!now.unsaved && now.hash(&d) == before.hash(&d));
+        assert_eq!(
+            block_on(steps::clear_unsaved(&mut c, Id::new(1), &d, &before)).expect("reads"),
+            Vec::<String>::new(),
+            "a saved servo is not rebooted"
+        );
         let _ = std::fs::remove_dir_all(out);
+    }
+
+    /// A command that leaves a stored field other than it found it, a set
+    /// installed volatile, is never rebooted, and neither is one that began
+    /// on a servo already unsaved: either holds a value its flash does not.
+    #[test]
+    fn a_volatile_value_is_never_rebooted_away() {
+        let (mut c, d) = fake(BaudRate::B3000000);
+        let id = Id::new(1);
+        let f = d.field("current_limit_counts").expect("field").addr;
+        let read = |c: &mut Client<FakePipe>| {
+            block_on(osc_measure::state::read(c, id, &d)).expect("state")
+        };
+        let before = read(&mut c);
+        let was = block_on(c.read(id, f, 2)).expect("read");
+        let other = (u16::from_le_bytes([was[0], was[1]]) - 1).to_le_bytes();
+        block_on(c.write(id, f, &other)).expect("write");
+        let lines = block_on(steps::clear_unsaved(&mut c, id, &d, &before)).expect("reads");
+        assert!(lines.is_empty(), "{lines:?}");
+        let installed = read(&mut c);
+        assert!(installed.unsaved);
+        assert_eq!(block_on(c.read(id, f, 2)).expect("read"), other);
+        // began unsaved, ends back on the flash's value: still left
+        block_on(c.write(id, f, &was)).expect("write");
+        let lines = block_on(steps::clear_unsaved(&mut c, id, &d, &installed)).expect("reads");
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(read(&mut c).unsaved);
     }
 
     /// `step stops` runs rest and the probe first into the same folder;
@@ -1148,7 +1251,7 @@ mod tests {
         assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
         let _ = std::fs::remove_dir_all(out);
 
-        let none = steps::StepInputs::load(None, None, None).expect("inputs");
+        let none = steps::StepInputs::load(None, None).expect("inputs");
         let dir = scratch("step-stops-none");
         let e = block_on(steps::step_stops(
             &mut c,
@@ -1200,7 +1303,7 @@ mod tests {
         assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
         let _ = std::fs::remove_dir_all(out);
 
-        let none = steps::StepInputs::load(None, None, None).expect("inputs");
+        let none = steps::StepInputs::load(None, None).expect("inputs");
         let dir = scratch("step-window-none");
         let e = block_on(steps::step_window(
             &mut c,
@@ -1260,7 +1363,7 @@ mod tests {
         assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
         let _ = std::fs::remove_dir_all(out);
 
-        let none = steps::StepInputs::load(None, None, None).expect("inputs");
+        let none = steps::StepInputs::load(None, None).expect("inputs");
         let dir = scratch("step-spins-none");
         let e = block_on(steps::step_spins(
             &mut c,
@@ -1314,7 +1417,7 @@ mod tests {
         assert!(!root.join("results/verify.json").exists());
         assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
 
-        let none = steps::StepInputs::load(None, None, None).expect("inputs");
+        let none = steps::StepInputs::load(None, None).expect("inputs");
         let e = block_on(steps::step_verify(
             &mut c,
             Id::new(1),
@@ -1342,7 +1445,7 @@ mod tests {
         v.as_object_mut().expect("object").remove("travel_deg");
         let p = dir.join("nameplate.json");
         std::fs::write(&p, serde_json::to_vec(&v).expect("json")).expect("write");
-        let e = steps::StepInputs::load(Some(&p), None, None)
+        let e = steps::StepInputs::load(Some(&p), None)
             .err()
             .expect("refused");
         let e = format!("{e:#}");
@@ -1352,7 +1455,7 @@ mod tests {
         );
 
         let (mut c, d) = fake(BaudRate::B3000000);
-        let none = steps::StepInputs::load(None, None, None).expect("inputs");
+        let none = steps::StepInputs::load(None, None).expect("inputs");
         let e = block_on(steps::step_probe(
             &mut c,
             Id::new(1),
