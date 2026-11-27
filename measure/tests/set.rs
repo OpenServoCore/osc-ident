@@ -1,11 +1,12 @@
 //! The set file against the notebooks' own: the set of record of mg90-d
 //! (`testdata/mg90-d/constants.json`, a byte copy of the notebooks'
-//! `mg90-d__dev-v006-2A-D.constants.json` at sha1 39f19217) loads, hashes
+//! `mg90-d__dev-v006-2A-D.constants.json` at sha1 c94abef7) loads, hashes
 //! and renders back byte for byte.
 
 mod common;
 
 use common::{inputs, record, rules_set, table, text};
+use osc_ident_inputs::{read, resolve, upgrade};
 use osc_measure::set::{SetFile, file_sha1, points_sha1};
 
 #[test]
@@ -13,15 +14,15 @@ fn a_notebook_set_file_loads_and_round_trips() {
     let file = text("testdata/mg90-d/constants.json");
     assert_eq!(
         file_sha1(file.as_bytes()),
-        "39f19217a854c0d4cdb9850254ff929e7596911c"
+        "c94abef7c670b1a3c3d5732374e72d478953c931"
     );
     let set = record();
     assert_eq!(set.render(), file, "rendered back byte for byte");
     assert_eq!(
         set.hash(),
-        "afc7744b70383bd4c121028eabc19aeff42f8398348d2c3ae382962c160801a9"
+        "e8520bef6124c6631ba5386c6387f88edcffe5132ca4277bd058b14b28ac61e9"
     );
-    assert_eq!(set.values().len(), 64);
+    assert_eq!(set.values().len(), 63);
     assert_eq!(set.table(), ("LIVE", points_sha1(&table().points).as_str()));
 
     // A value edited by hand, a plant and a protection field.
@@ -57,7 +58,7 @@ fn a_notebook_set_file_loads_and_round_trips() {
 fn a_set_from_the_rules_is_the_set_of_record_but_for_the_held_field() {
     let ours = rules_set(&inputs(), &table());
     let rec = record();
-    assert_eq!(ours.values().len(), 63);
+    assert_eq!(ours.values().len(), 62);
     for (name, v) in rec.values() {
         match name {
             "fric_breakaway_counts" => assert_eq!(ours.value(name), None),
@@ -66,4 +67,40 @@ fn a_set_from_the_rules_is_the_set_of_record_but_for_the_held_field() {
     }
     assert_eq!(ours.table(), rec.table());
     assert_eq!(ours.slots(), rec.slots());
+}
+
+/// The record's servo profile and its own policy, every rule-bound value in
+/// its fixed form, over the record's measured inputs give the set the
+/// version 0 files give, byte for byte; so do the version 0 files read
+/// through the migration. The overcurrent window comes from the board.
+#[test]
+fn the_record_inputs_as_profile_and_policy_bind_the_record_set() {
+    let v0 = rules_set(&inputs(), &table()).render();
+    let pairs = [
+        (
+            "testdata/mg90-d/profile.json",
+            "testdata/mg90-d/policy-of-record.json",
+        ),
+        (
+            "testdata/mg90-d/nameplate.json",
+            "testdata/mg90-d/policy.json",
+        ),
+    ];
+    for (profile, policy) in pairs {
+        let mut i = inputs();
+        let u = upgrade(
+            read::profile(&text(profile)).expect("profile"),
+            Some(read::policy(&text(policy), "policy").expect("policy")),
+        )
+        .expect("upgrades");
+        let r = resolve(&u.profile, &u.policy, Some(&i.board.facts())).expect("resolves");
+        assert_eq!(r.policy.oc_trip_samples, Some(8.0));
+        i.nameplate = r.nameplate;
+        i.policy = r.policy;
+        assert_eq!(
+            rules_set(&i, &table()).render(),
+            v0,
+            "{profile} with {policy}"
+        );
+    }
 }

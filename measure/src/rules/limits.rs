@@ -69,8 +69,8 @@ fn current_limit(c: &mut Ctx) -> Result<f64, Fail> {
     Ok(current_limit_a(c)? * shunt_counts_per_a(c)?)
 }
 
-fn i_cont(c: &mut Ctx) -> Result<f64, Fail> {
-    let ma = get!(c, policy, i_cont_ma)?;
+fn yield_current(c: &mut Ctx) -> Result<f64, Fail> {
+    let ma = get!(c, policy, yield_current_ma)?;
     ma_to_counts(c, ma)
 }
 
@@ -127,20 +127,12 @@ fn cutoff(c: &mut Ctx) -> Result<f64, Fail> {
     Ok(100.0 * get!(c, policy, cutoff_c)?)
 }
 
-/// The undervolt floor at the rail as the rail tap reads it, its offset
-/// with it.
-fn v_undervolt(c: &mut Ctx) -> Result<f64, Fail> {
-    let offset = q!(c, measured, rail_offset_counts)?;
-    let v = get!(c, policy, v_undervolt_v)?;
-    Ok(offset + v * q!(c, measured, rail_counts_per_v)?)
-}
-
-/// The rail fold's slope: the admittance of the source the policy
-/// designs for, shunt counts per rail count.
+/// The rail fold's slope: the admittance of the board's source, shunt
+/// counts per rail count through the measured chains.
 fn rail_fold(c: &mut Ctx) -> Result<f64, Fail> {
     let shunt = shunt_counts_per_a(c)?;
     let rail = q!(c, measured, rail_counts_per_v)?;
-    Ok(shunt / (rail * get!(c, policy, rail_source_ohm)?))
+    Ok(shunt * 1000.0 / (rail * board!(c, rail_source_mohm)))
 }
 
 fn pos_error(c: &mut Ctx) -> Result<f64, Fail> {
@@ -180,7 +172,8 @@ pub const RULES: &[Rule] = table![
     stall_time_ticks: "stall_time.policy", Format::of(Kind::U32), "ticks", Policy, stall_time;
     stall_omega_max_cps: "stall_omega_max.policy", Format::of(U16), "count/s", Policy,
         stall_omega_max;
-    i_cont_counts: "i_cont.policy", Format::of(U16), "ccounts", Policy, i_cont;
+    yield_current_counts: "yield_current.policy", Format::of(U16), "ccounts", Policy,
+        yield_current;
     stall_release_counts: "stall_release.policy", Format::of(U16), "ccounts", Policy, stall_release;
     stall_tau_trip_counts: "stall_tau_trip.policy", Format::of(U16), "ccounts", Policy,
         stall_tau_trip;
@@ -189,21 +182,20 @@ pub const RULES: &[Rule] = table![
     openloop_zero_brake: "openloop_zero_brake.policy", Format::of(Kind::Bool), "flag", Policy,
         zero_brake;
     cutoff_cc: "cutoff.policy", Format::of(Kind::I16), "cC", Policy, cutoff;
-    v_undervolt_counts: "v_undervolt.rail", Format::of(U16), "vcounts", Policy, v_undervolt;
     pos_error_time_ticks: "pos_error_time.policy", Format::of(Kind::U32), "ticks", Policy,
         pos_error_time;
     pos_error_counts: "pos_error.policy", Format::of(U16), "counts", Policy, pos_error;
     sensor_delta_max: "sensor_delta.policy", Format::of(U16), "raw counts/tick", Policy,
         sensor_delta;
     sensor_bad_count: "sensor_bad.policy", Format::of(Kind::U8), "samples", Policy, sensor_bad;
-    rail_fold_q8: "rail_fold.source", Format::q(U16, 8), "ccounts/vcount", Policy, rail_fold;
+    rail_fold_q8: "rail_fold.board", Format::q(U16, 8), "ccounts/vcount", Board, rail_fold;
     vdd_mv: "vdd.board", Format::of(U16), "mV", Board, vdd;
 ];
 
 /// Refuse a field over the one that bounds it: the move speed over the
-/// speed ceiling, and the press fold's release at or over the continuous
+/// speed ceiling, and the press fold's release at or over the yield
 /// current (which a held press would never let go of, and under which the
-/// Yield response never folds). The continuous current 0 reads as the cap.
+/// Yield response never folds). The yield current 0 reads as the cap.
 pub(super) fn refuse_over_bounds(set: &mut Set) {
     if let (Some(v), Some(ceiling)) = (
         set.value("velocity_limit_cps"),
@@ -216,17 +208,15 @@ pub(super) fn refuse_over_bounds(set: &mut Set) {
         );
     }
     if let Some(release) = set.value("stall_release_counts") {
-        let held = match set.value("i_cont_counts") {
+        let held = match set.value("yield_current_counts") {
             Some(0) => set.value("current_limit_counts"),
             other => other,
         };
         match held {
-            Some(i_cont) if release < i_cont => {}
-            Some(i_cont) => set.refuse(
+            Some(held) if release < held => {}
+            Some(held) => set.refuse(
                 "stall_release_counts",
-                format!(
-                    "stall_release_counts {release} is not under the continuous current {i_cont}"
-                ),
+                format!("stall_release_counts {release} is not under the yield current {held}"),
             ),
             None => set.refuse(
                 "stall_release_counts",

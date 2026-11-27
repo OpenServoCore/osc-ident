@@ -25,16 +25,14 @@ const WAS: [&str; 2] = ["held", "adopted"];
 
 /// Where a servo answers, not what it is (protocol sec 5): in no set.
 pub const COMMS: [&str; 3] = ["id", "baud_rate_idx", "response_deadline_us"];
-pub const STAMP: &str = "plant_stamp";
 pub const WIDE: &str = "adc_wide_mid_q4";
 /// What this tool never writes, whatever a set holds: the bus front, the
-/// stamp (it is computed), the supply word a capture is matched to its
-/// board by, and the pot force terms, which are tuning for the load.
-pub const NEVER: [&str; 7] = [
+/// supply word a capture is matched to its board by, and the pot force
+/// terms, which are tuning for the load.
+pub const NEVER: [&str; 6] = [
     "id",
     "baud_rate_idx",
     "response_deadline_us",
-    STAMP,
     "vdd_mv",
     "pot_steady_counts_per_a",
     "pot_fast_counts_per_a",
@@ -62,11 +60,11 @@ impl Looser {
 /// The fields whose change is a change of what protects the motor, the
 /// train and the rail, as the notebooks list them (`LOOSER`), read off the
 /// kernel's use of each.
-const LOOSER: [(&str, Looser); 26] = [
+const LOOSER: [(&str, Looser); 25] = [
     ("current_limit_counts", Looser::Up),
     ("stall_tau_trip_counts", Looser::Up),
-    // the press arms over the continuous current and folds to it; 0 reads as the cap
-    ("i_cont_counts", Looser::Judged),
+    // the press arms over the yield current and folds to it; 0 reads as the cap
+    ("yield_current_counts", Looser::Judged),
     ("stall_release_counts", Looser::Up),
     ("stall_response", Looser::Judged),
     ("stall_time_ticks", Looser::Up),
@@ -75,7 +73,6 @@ const LOOSER: [(&str, Looser); 26] = [
     ("oc_trip_ticks", Looser::Up),
     ("duty_max_q15", Looser::Up),
     ("cutoff_cc", Looser::Up),
-    ("v_undervolt_counts", Looser::Down),
     // 0 turns the fold off
     ("rail_fold_q8", Looser::Judged),
     ("pos_error_counts", Looser::Up),
@@ -96,7 +93,10 @@ const LOOSER: [(&str, Looser); 26] = [
 ];
 /// A protection field a firmware change took out of the table: a set
 /// written while it stood still names it.
-const RETIRED: [(&str, Looser); 1] = [("derate_start_cc", Looser::Up)];
+const RETIRED: [(&str, Looser); 2] = [
+    ("derate_start_cc", Looser::Up),
+    ("v_undervolt_counts", Looser::Down),
+];
 
 /// The fields each bounding field bounds: none is ever over it.
 const BOUNDS: [(&str, &[&str]); 1] = [("speed_ceiling_cps", &["velocity_limit_cps"])];
@@ -129,6 +129,12 @@ const LEAD: [&str; 10] = [
     "needs",
     "datasheet_candidate",
 ];
+
+/// Whether the firmware took `name` out of the table: a set written while it
+/// stood still names it, and nothing writes or checks it.
+pub fn retired(name: &str) -> bool {
+    RETIRED.iter().any(|(n, _)| *n == name)
+}
 
 pub fn looser(name: &str) -> Option<Looser> {
     LOOSER

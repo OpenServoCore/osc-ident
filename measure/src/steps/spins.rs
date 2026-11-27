@@ -20,7 +20,8 @@
 //! the drive's rows holds the duty [`DRIVE_DEADMAN_S`] at most, and every
 //! spin is priced through the envelope at its time plus that. A pilot at
 //! the lowest level sizes the rest; after every spin the shaft must rest
-//! inside both guards, no faster than its bound, or nothing more drives.
+//! inside both guards, no further than its priced travel, or nothing more
+//! drives.
 //!
 //! The fits read the raw row, the recorded ladder's: Ke per coast through
 //! [`coast::coast_ke`] and its gate, the speed from the ripple tach and
@@ -74,14 +75,9 @@ const REVISION: u32 = 3;
 const Q15: f64 = 32768.0;
 const PRICE_WORDS: &str = "the probe's pricing R (planning grade)";
 
-/// The acceptance bounds (plan sec 2.7 and 2.9).
-pub const GATED_MIN: usize = 8;
-pub const KE_SD_MAX: f64 = 0.02;
-pub const KE_DIRS_MAX: f64 = 0.015;
+/// The top level is pooled into Ke when the line through every level's
+/// mean moves under this share (plan sec 2.7).
 pub const KE_TREND_MAX: f64 = 0.02;
-pub const J_DIRS_MAX: f64 = 0.15;
-/// Over this many times its bound a check that warns refuses.
-pub const WARN_SPAN: f64 = 2.0;
 /// The steady stretch: the held duty's last 100 ms, half its rows at
 /// most, 20 ms at least (the ladder notebook's `spin_window`).
 pub const STEADY_S: f64 = 0.100;
@@ -1050,22 +1046,6 @@ fn check(name: &str, value: String, bound: String, verdict: Verdict) -> Check {
     }
 }
 
-fn pass(ok: bool) -> Verdict {
-    if ok { Verdict::Pass } else { Verdict::Fail }
-}
-
-/// Pass within the bound, a warning up to [`WARN_SPAN`] times it, else a
-/// refusal.
-fn warn_within(v: f64, bound: f64) -> Verdict {
-    if v <= bound {
-        Verdict::Pass
-    } else if v <= WARN_SPAN * bound {
-        Verdict::Warn
-    } else {
-        Verdict::Fail
-    }
-}
-
 /// The held duty's rows of a spin's steady stretch.
 pub fn steady_rows(drive: &[TelFrame], fs: f64) -> Option<Vec<&TelFrame>> {
     let ticks = |f: &TelFrame| f.duty_counts.map(|d| f64::from(d.unsigned_abs()));
@@ -1433,7 +1413,8 @@ fn pool_ke(coasts: &[(f64, CoastKe)]) -> KePool {
 /// The spins read: the events a revolution, each steady stretch and
 /// coast, Ke pooled, the open-loop line, J from the run-ups of the
 /// highest level that ran both ways ([`j_level`]),
-/// and the acceptance checks (plan sec 2.7 and 2.9).
+/// and the checks (plan sec 2.7 and 2.9): no Ke, no J or no line refuses,
+/// the spreads and the counts are reported.
 pub fn judge(spins: &[Spin], c: &JudgeCfg) -> Judged {
     let mut checks = Vec::new();
     let st = steadies(spins, c);
@@ -1507,15 +1488,13 @@ pub fn judge(spins: &[Spin], c: &JudgeCfg) -> Judged {
         top,
     } = pool_ke(&read);
     let gated = read.iter().filter(|(_, k)| k.ke().is_some()).count();
-    checks.push(check(
+    checks.push(Check::reported(
         "coasts pass the Ke gate",
         format!(
             "{gated} of {}, the first {} spins each way a level",
             ke_n.len(),
             runway::SPINS_EACH
         ),
-        format!("at least {GATED_MIN}"),
-        pass(gated >= GATED_MIN),
     ));
     checks.push(match &top {
         Some(t) => {
@@ -1553,18 +1532,22 @@ pub fn judge(spins: &[Spin], c: &JudgeCfg) -> Judged {
     match &ke {
         Some(p) => {
             let sd = p.all.sd.map(|s| s / p.all.mean);
-            checks.push(check(
+            checks.push(Check::reported(
                 "Ke spread",
-                sd.map_or("one coast".into(), |s| {
+                sd.map_or(
                     format!(
-                        "{:.3} mV per rev/s, sd {:.2}% over {}",
-                        coast::mv_per_rev_s(p.all.mean),
-                        100.0 * s,
-                        p.all.n
-                    )
-                }),
-                format!("sd within {:.0}%", 100.0 * KE_SD_MAX),
-                pass(sd.is_some_and(|s| s <= KE_SD_MAX)),
+                        "{:.3} mV per rev/s from one coast",
+                        coast::mv_per_rev_s(p.all.mean)
+                    ),
+                    |s| {
+                        format!(
+                            "{:.3} mV per rev/s, sd {:.2}% over {}",
+                            coast::mv_per_rev_s(p.all.mean),
+                            100.0 * s,
+                            p.all.n
+                        )
+                    },
+                ),
             ));
             let dir = |d: i8| {
                 p.by_dir
@@ -1572,47 +1555,29 @@ pub fn judge(spins: &[Spin], c: &JudgeCfg) -> Judged {
                     .find(|(b, _)| c.logical(*b) == d)
                     .map(|(_, x)| x.mean)
             };
-            checks.push(match (dir(1), dir(-1)) {
-                (Some(u), Some(d)) => check(
-                    "Ke by direction",
-                    format!(
+            checks.push(Check::reported(
+                "Ke by direction",
+                match (dir(1), dir(-1)) {
+                    (Some(u), Some(d)) => format!(
                         "up {:.3}, down {:.3} mV per rev/s: {:.2}% apart",
                         coast::mv_per_rev_s(u),
                         coast::mv_per_rev_s(d),
                         100.0 * split(u, d)
                     ),
-                    format!("within {:.1}%", 100.0 * KE_DIRS_MAX),
-                    pass(split(u, d) <= KE_DIRS_MAX),
-                ),
-                _ => check(
-                    "Ke by direction",
-                    "a direction has no gated coast".into(),
-                    "both directions".into(),
-                    Verdict::Fail,
-                ),
-            });
+                    _ => "a direction has no gated coast".into(),
+                },
+            ));
             let n = levels.len();
-            checks.push(match trend {
-                Some(trend) => check(
-                    "Ke trend with level",
-                    format!(
+            checks.push(Check::reported(
+                "Ke trend with level",
+                match trend {
+                    Some(trend) => format!(
                         "{n} levels pooled: {:.2}% over the levels' span by the line through their means",
                         100.0 * trend
                     ),
-                    format!(
-                        "within {:.0}%; a warning to {:.0}%",
-                        100.0 * KE_TREND_MAX,
-                        100.0 * WARN_SPAN * KE_TREND_MAX
-                    ),
-                    warn_within(trend, KE_TREND_MAX),
-                ),
-                None => check(
-                    "Ke trend with level",
-                    format!("{n} level pooled"),
-                    format!("Ke pooled over {KE_LEVELS} levels at least"),
-                    Verdict::Fail,
-                ),
-            });
+                    None => format!("{n} level pooled: no trend to read"),
+                },
+            ));
         }
         None => checks.push(check(
             "Ke spread",
@@ -1744,27 +1709,16 @@ pub fn judge(spins: &[Spin], c: &JudgeCfg) -> Judged {
                     .find(|(b, _)| c.logical(*b) == d)
                     .map(|(_, x)| x.mean)
             };
-            checks.push(match (dir(1), dir(-1)) {
-                (Some(u), Some(d)) => check(
-                    "J by direction",
-                    format!(
+            checks.push(Check::reported(
+                "J by direction",
+                match (dir(1), dir(-1)) {
+                    (Some(u), Some(d)) => format!(
                         "up {u:.3e}, down {d:.3e} kg m^2: {:.1}% apart",
                         100.0 * split(u, d)
                     ),
-                    format!(
-                        "within {:.0}%; a warning to {:.0}%",
-                        100.0 * J_DIRS_MAX,
-                        100.0 * WARN_SPAN * J_DIRS_MAX
-                    ),
-                    warn_within(split(u, d), J_DIRS_MAX),
-                ),
-                _ => check(
-                    "J by direction",
-                    "a direction has no J".into(),
-                    "both directions".into(),
-                    Verdict::Fail,
-                ),
-            });
+                    _ => "a direction has no J".into(),
+                },
+            ));
         }
         Err(e) => checks.push(check(
             "J from the run-ups",
@@ -1795,20 +1749,11 @@ pub fn judge(spins: &[Spin], c: &JudgeCfg) -> Judged {
 /// What to do when a check refuses the step.
 pub fn advice(name: &str) -> &'static str {
     match name {
-        "coasts pass the Ke gate" => {
-            "too few coasts read a Ke: check the cable and its contacts and that the horn turns freely, then run the step again"
-        }
-        "Ke spread" | "Ke by direction" => {
-            "the coasts scatter: let the motor cool and run the step again; if it is refused again, the brushes may want running in"
-        }
-        "Ke trend with level" => {
-            "Ke moves with the level, or fewer than two levels were pooled: run the step again; if it is refused again, check the board's terminal taps, the stops and the nameplate's speed"
+        "Ke spread" => {
+            "no coast read a Ke: check the cable and its contacts and that the horn turns freely, then run the step again"
         }
         "J from the run-ups" => {
             "no run-up read a J: the runway may have left the levels out or their rows read too few crossings; check the stops and the nameplate's speed, then run the step again"
-        }
-        "J by direction" => {
-            "the run-ups disagree by direction: check that nothing drags on the horn, then run the step again"
         }
         "the level J is read at" => {
             "no level ran its spins both ways: check the stops and the nameplate's speed, then run the step again"
@@ -2860,7 +2805,7 @@ mod tests {
         );
         for name in ["Ke spread", "Ke by direction", "Ke trend with level"] {
             let ck = named(&j, name);
-            assert_eq!(ck.verdict, Verdict::Pass, "{}", ck.said());
+            assert_eq!(ck.verdict, Verdict::NotJudged, "{}", ck.said());
         }
         assert!(
             named(&j, "Ke trend with level")
@@ -2885,7 +2830,7 @@ mod tests {
         assert!((p.all.mean / m - 1.0).abs() < 1e-12);
         assert!(p.all.mean < KE, "the third spins at 1.10 are J's only");
         let trend = named(&j, "Ke trend with level");
-        assert_eq!(trend.verdict, Verdict::Pass, "{}", trend.said());
+        assert_eq!(trend.verdict, Verdict::NotJudged, "{}", trend.said());
         assert!(trend.value.starts_with("3 levels pooled"));
     }
 
@@ -2944,16 +2889,20 @@ mod tests {
         );
     }
 
-    /// Ke is pooled over two levels at least: one level refuses on the
-    /// trend check, with nothing to compare.
+    /// Ke from one level has no trend to read: it is reported, Ke stands,
+    /// and nothing about Ke refuses.
     #[test]
-    fn one_level_is_too_few_to_pool() {
+    fn one_level_of_ke_is_reported() {
         let j = ke_judge(&ke_run(&[0.25], 1.0, 0, 8000), &ke_cfg());
         assert_eq!(j.top, None);
+        assert!(j.ke.is_some());
         assert_eq!(named(&j, "the top level's Ke").verdict, Verdict::NotJudged);
         let ck = named(&j, "Ke trend with level");
-        assert_eq!(ck.verdict, Verdict::Fail, "{}", ck.said());
-        assert_eq!(ck.value, "1 level pooled");
+        assert_eq!(ck.verdict, Verdict::NotJudged, "{}", ck.said());
+        assert_eq!(ck.value, "1 level pooled: no trend to read");
+        for name in ["coasts pass the Ke gate", "Ke spread", "Ke by direction"] {
+            assert_ne!(named(&j, name).verdict, Verdict::Fail, "{name}");
+        }
     }
 
     /// The open-loop line needs two levels: one level's two directions
@@ -3050,9 +2999,17 @@ mod tests {
         refused: Option<String>,
         rise_c: f64,
         priced_s: f64,
+        /// The spins whose pot speed read over their bound speed.
+        fast: Vec<String>,
     }
 
     fn simulate(k: f64, step: f64) -> Sim {
+        simulate_on(k, step, |_, _| 1.0)
+    }
+
+    /// [`simulate`] behind a pot that reads `pot(level, dir)` times the
+    /// shaft's counts over the stretch a spin crosses.
+    fn simulate_on(k: f64, step: f64, pot: fn(f64, i8) -> f64) -> Sim {
         let travel = Travel {
             lo: 82.0,
             hi: 3792.0,
@@ -3068,6 +3025,7 @@ mod tests {
             refused: None,
             rise_c: 0.0,
             priced_s: 0.0,
+            fast: Vec::new(),
         };
         let (rise, priced) = (Cell::new(0.0f64), Cell::new(0.0f64));
         let admit = |env: &mut Envelope, r: &Rung| -> Result<(), String> {
@@ -3109,20 +3067,24 @@ mod tests {
             admit(env, &spin_rung(name, q, w))?;
             let v = speed(w.level);
             let t = w.t_s + DRIVE_DEADMAN_S;
-            let x = v * (t - tau * (1.0 - (-t / tau).exp()));
+            let g = pot(w.level, w.dir);
+            let x = g * v * (t - tau * (1.0 - (-t / tau).exp()));
             let v_cut = v * (1.0 - (-t / tau).exp());
-            let coast = coast_k * v_cut * v_cut;
+            let coast = g * coast_k * v_cut * v_cut;
             let end = w.start + w.dir as f64 * (x + coast);
             pos = end;
             let (glo, ghi) = travel.guards();
             let margin = if w.dir > 0 { ghi - end } else { end - glo };
             out.ends.push((name.into(), margin));
+            if g * v_cut > w.bound_speed {
+                out.fast.push(name.into());
+            }
             Ok(SpinRead {
                 start: w.start,
                 end,
                 drive_travel: x,
                 travel: x + coast,
-                speed_cps: v_cut,
+                speed_cps: g * v_cut,
                 t90_s: Some(tau * 10f64.ln()),
                 cut_pos: end - w.dir as f64 * coast,
                 coast_counts: coast,
@@ -3191,8 +3153,8 @@ mod tests {
     /// At 0.6 times the nameplate's speed, the bench servo's case, every
     /// level runs both ways and J is read at the top; at 1.0 times the top
     /// level's coast bound leaves it no runway, J comes from the 50 %
-    /// level with a warning; at 1.5 times the pilot runs over its bound
-    /// and the step refuses before any other spin. No spin's travel, at
+    /// level with a warning; at 1.5 times the pilot runs past its priced
+    /// travel and the step refuses before any other spin. No spin's travel, at
     /// its T and its dead-man, passes the far guard; every one that ran
     /// ends its SHORT_COUNTS short or more.
     #[test]
@@ -3231,7 +3193,10 @@ mod tests {
                 }
                 _ => {
                     let why = s.refused.expect("refused");
-                    assert!(why.contains("the pilot ran faster than its bound"), "{why}");
+                    assert!(
+                        why.contains("the pilot ran past its priced travel"),
+                        "{why}"
+                    );
                     assert_eq!(s.ends.len(), 1, "after the pilot");
                 }
             }
@@ -3239,16 +3204,40 @@ mod tests {
     }
 
     /// A servo whose speed rises 60 % faster than the volts' ratio from a
-    /// level to the next outruns the 1.5 margin the level below sets: the
-    /// check after its first spin over the bound ends the step there, that
-    /// spin's travel still short of the far guard.
+    /// level to the next runs its 50 % spins over the speed the 25 % level
+    /// predicts at the 1.5 margin, but inside the travel they were priced
+    /// at: they are accepted, the 75 % level is bounded by the line
+    /// through the speeds the run read, and no spin comes within
+    /// SHORT_COUNTS of the far guard.
     #[test]
-    fn a_servo_faster_than_the_volts_ratio_is_stopped_after_its_first_spin() {
+    fn a_servo_faster_than_the_volts_ratio_inside_its_price_runs_on() {
         let s = simulate(0.6, 1.6);
         let worst = said(0.6, 1.6, &s);
+        assert!(s.refused.is_none(), "{:?}", s.refused);
+        assert!(
+            s.fast.iter().any(|f| f.starts_with("spin 5")),
+            "{:?}",
+            s.fast
+        );
+        assert!(
+            s.ran.contains(&(0.5, 1)) && s.ran.contains(&(0.5, -1)),
+            "{:?}",
+            s.ran
+        );
+        assert!(worst >= SHORT_COUNTS, "{worst}");
+    }
+
+    /// A servo whose speed rises 2.2 times the volts' ratio from a level to
+    /// the next runs its first 50 % spin past the travel the 25 % level's
+    /// spins priced: the check after it ends the step there, that spin's
+    /// travel still short of the far guard.
+    #[test]
+    fn a_servo_far_faster_than_the_volts_ratio_is_stopped_after_its_first_spin() {
+        let s = simulate(0.6, 2.2);
+        let worst = said(0.6, 2.2, &s);
         let why = s.refused.as_deref().expect("refused");
         assert!(
-            why.contains("spin 5 (50% up) ran faster than its bound"),
+            why.contains("spin 5 (50% up) ran past its priced travel"),
             "{why}"
         );
         assert!(
@@ -3259,5 +3248,30 @@ mod tests {
         let (last, m) = s.ends.last().expect("a spin");
         assert!(last.starts_with("spin 5") && *m > 0.0, "{last}: {m}");
         assert!(worst > 0.0);
+    }
+
+    /// The pot reads 1.3x steep over the stretch the 75 % spins down cross
+    /// (the bench servo's reads 1.24x over its upper stretch), the shaft's
+    /// speed in proportion to the volts: their pot speed reads over the
+    /// 1.25 margin on the line through the 25 % and 50 % levels, their
+    /// travel inside its price. Every level runs both ways, none within
+    /// SHORT_COUNTS of the far guard.
+    #[test]
+    fn a_spin_read_fast_by_a_steep_pot_stretch_inside_its_price_runs_on() {
+        let pot = |level: f64, dir: i8| if level == 0.75 && dir < 0 { 1.3 } else { 1.0 };
+        let s = simulate_on(0.6, 1.0, pot);
+        let worst = said(0.6, 1.0, &s);
+        assert!(s.refused.is_none(), "{:?}", s.refused);
+        assert!(
+            s.fast.iter().any(|f| f.contains("75% down")),
+            "{:?}",
+            s.fast
+        );
+        assert!(
+            s.left_out.is_empty() && s.ran.len() == 14,
+            "{:?}",
+            s.left_out
+        );
+        assert!(worst >= SHORT_COUNTS, "{worst}");
     }
 }

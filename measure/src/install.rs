@@ -1,18 +1,17 @@
 //! The safe configuration path, async over the client: `check` reads the
-//! servo against a set, `install` makes it equal the set volatile and
-//! stamps it, `save` keeps a backup of the stored state and then makes the
+//! servo against a set, `install` makes it equal the set volatile, every
+//! write read back, `save` keeps a backup of the stored state and then makes the
 //! set permanent, `restore` puts a recorded state back. Nothing drives the
 //! motor, every write is refused under torque, and there is no path that
-//! wipes the stored data: a servo whose saved settings are corrupt is
-//! refused.
+//! wipes the stored data. The stored state is information: no verb refuses
+//! on it, and a servo that boots on defaults is written like any.
 
 use std::fmt;
 use std::time::Duration;
 
-use osc_client::data_state::{CONFIG_CORRUPT, PLANT_UNSET, STAMP_MISMATCH};
 use osc_client::descriptor::{Descriptor, Field};
 use osc_client::pos_lut::{self, INTERVALS};
-use osc_client::{Client, Error, Id, mgmt, pipe::Pipe, stamp};
+use osc_client::{BaudRate, Client, Error, Id, mgmt, pipe::Pipe};
 use serde_json::Value;
 
 use crate::pyjson::dumps;
@@ -28,6 +27,7 @@ pub const AFTER: &str = "backup/after.json";
 const STOPS: [&str; 2] = ["raw_min", "raw_max"];
 const BOOT_WAIT: Duration = Duration::from_millis(500);
 const BOOT_TRIES: u32 = 10;
+const SWEEP_QUIET: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refused(pub String);
@@ -74,11 +74,18 @@ pub enum Step {
         from: String,
         to: String,
     },
-    Stamped(u16),
     Backup(String),
     Saved,
     After(String),
     Rebooted,
+    /// A field of the set the firmware took out of the table: not written.
+    Retired(String),
+    /// After a reboot the servo answered at `at`, its saved baud, and was
+    /// moved back to the run's rate `run`, volatile.
+    Moved {
+        at: BaudRate,
+        run: BaudRate,
+    },
 }
 
 impl fmt::Display for Step {
@@ -89,10 +96,6 @@ impl fmt::Display for Step {
             Step::Table { from, to } => {
                 write!(f, "position table: {from} -> {to}, every page read back")
             }
-            Step::Stamped(s) => write!(
-                f,
-                "stamped {s:#06x}: the data state reads no stamp mismatch"
-            ),
             Step::Backup(p) => write!(
                 f,
                 "the stored state is backed up to {p}, read back the same"
@@ -100,8 +103,26 @@ impl fmt::Display for Step {
             Step::Saved => write!(f, "SAVE: CONFIG and CALIB are in flash"),
             Step::After(p) => write!(f, "the state after the SAVE is in {p}"),
             Step::Rebooted => write!(f, "rebooted: the servo runs its saved state"),
+            Step::Retired(name) => write!(
+                f,
+                "{name}: the firmware has no such field any more, the set's value is not written"
+            ),
+            Step::Moved { at, run } => write!(
+                f,
+                "after the reboot the servo answers at {}, its saved baud; moved it to {}, volatile",
+                mbaud(*at),
+                mbaud(*run)
+            ),
         }
     }
+}
+
+/// The lines of the moves back to the run's rate among `steps`.
+pub fn moves(steps: &[Step]) -> impl Iterator<Item = String> + '_ {
+    steps
+        .iter()
+        .filter(|s| matches!(s, Step::Moved { .. }))
+        .map(ToString::to_string)
 }
 
 fn spaced(b: &[u8]) -> String {
@@ -119,13 +140,31 @@ pub struct Checked {
     /// The fields a host writes that the set does not hold, each with the
     /// servo's value.
     pub unowned: Vec<String>,
-    pub data: String,
-    pub stamp: String,
+    /// `loaded`, or the images on their defaults (`State::settings_said`).
+    pub settings: String,
+    /// The modes the servo refuses now, `none` when it refuses none.
+    pub refused: String,
+    pub unsaved: bool,
+    /// The servo's fingerprint (`State::hash`).
+    pub servo: String,
 }
 
 impl Checked {
+    /// The servo holds the set. The stored state is no part of it.
     pub fn clean(&self) -> bool {
-        self.differences.is_empty() && self.data == "clean"
+        self.differences.is_empty()
+    }
+
+    /// Why a SAVE of the servo as checked is refused: the set has not
+    /// landed.
+    pub fn unsaveable(&self) -> Option<String> {
+        (!self.clean()).then(|| {
+            format!(
+                "after the install the servo is not the set (settings {}): {}",
+                self.settings,
+                self.differences.join("; ")
+            )
+        })
     }
 }
 
@@ -133,6 +172,9 @@ impl Checked {
 pub fn differences(set: &SetFile, state: &State, d: &Descriptor) -> Vec<String> {
     let mut out = Vec::new();
     for (name, v) in set.values() {
+        if set::retired(name) {
+            continue;
+        }
         let Some(f) = d.field(name) else {
             out.push(format!(
                 "{name}: the servo names no such field, set {}",
@@ -199,22 +241,18 @@ pub async fn check<P: Pipe>(
     Ok(Checked {
         differences: differences(set, &state, d),
         unowned: unowned(set, &state, d),
-        data: state.data_said(),
-        stamp: state.stamp_said(),
+        settings: state.settings_said(),
+        refused: state.refused_said(),
+        unsaved: state.unsaved,
+        servo: state.hash(d),
     })
 }
 
-/// Refused with nothing written: torque on, or saved settings no write
-/// verb may touch.
+/// Refused with nothing written: torque on.
 pub fn writable_now(state: &State) -> Result<(), Refused> {
     if state.torque {
         return Err(Refused(
             "torque_enable is on: this tool writes a servo only with torque off".into(),
-        ));
-    }
-    if state.data.flags & CONFIG_CORRUPT != 0 {
-        return Err(Refused(
-            "the servo's saved settings are unreadable (CONFIG_CORRUPT): `osc recover` is the way back, this tool refuses such a servo".into(),
         ));
     }
     Ok(())
@@ -247,6 +285,9 @@ fn plan<'d>(
     };
     let mut want: Vec<(&'d Field, Vec<u8>)> = Vec::new();
     for (name, v) in set.values() {
+        if set::retired(name) {
+            continue;
+        }
         let Some(f) = d
             .fields
             .iter()
@@ -482,7 +523,7 @@ async fn apply<P: Pipe>(
         }
         pending = again;
     }
-    let now = if *written {
+    if *written {
         let now = state::read(c, id, d).await?;
         let left = differences(set, &now, d);
         if !left.is_empty() {
@@ -491,24 +532,6 @@ async fn apply<P: Pipe>(
                 left.join("; ")
             )));
         }
-        now
-    } else {
-        state.clone()
-    };
-    if *written || !now.stamp.matches() || now.data.flags & STAMP_MISMATCH != 0 {
-        *written = true;
-        let s = stamp::restamp(c, id, d).await?;
-        let v = stamp::verdict(c, id, d).await?;
-        let data = osc_client::data_state::read(c, id, d).await?;
-        if v.stored != s || !v.matches() || data.flags & (STAMP_MISMATCH | PLANT_UNSET) != 0 {
-            return Err(Refused(format!(
-                "the stamp {s:#06x} did not bless the set: stamp reads {:#06x} over a live set of {:#06x}, data state {}",
-                v.stored,
-                v.computed,
-                data.names()
-            )));
-        }
-        steps.push(Step::Stamped(s));
     }
     Ok(())
 }
@@ -527,26 +550,108 @@ async fn await_boot<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<(), Error> {
     Err(last)
 }
 
+fn mbaud(r: BaudRate) -> String {
+    format!("{}M", r.as_hz() as f64 / 1e6)
+}
+
+/// MGMT REBOOT, and the servo found after it. A servo boots on its saved
+/// baud, which a volatile move of the bus does not change: silent at the
+/// run's rate, it is looked for at the others by ENUM and must be on the
+/// roster there by its id. `Some` is the rate it answers at, the host left
+/// there for the caller's reads ahead of [`home`].
+async fn boot<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Option<BaudRate>, Refused> {
+    mgmt::reboot(c, id).await?;
+    let run = c.info().bps;
+    let silent = match await_boot(c, id).await {
+        Ok(()) => return Ok(None),
+        Err(e @ Error::Timeout { .. }) => e,
+        Err(e) => return Err(e.into()),
+    };
+    let Some(run) = BaudRate::from_hz(run) else {
+        return Err(silent.into());
+    };
+    let pinged = format!(
+        "no answer at {} after the REBOOT it acked ({BOOT_TRIES} pings over {:.0} s)",
+        mbaud(run),
+        (BOOT_WAIT * BOOT_TRIES).as_secs_f64()
+    );
+    let Some(at) = mgmt::find_bus_baud(c).await? else {
+        c.host_baud(run).await?;
+        return Err(Refused(format!(
+            "{pinged}, and no ENUM answer at 1M, 0.5M, 2M or 3M either: the servo answers at no rate on this bus"
+        )));
+    };
+    let roster = mgmt::discover(c).await?;
+    // The first unicast right behind a discover sweep is lost about one
+    // run in twenty; one sent 5 s after it was observed clean.
+    c.pause(SWEEP_QUIET).await;
+    if !roster.iter().any(|f| f.id == id) {
+        let ids: Vec<String> = roster.iter().map(|f| f.id.as_byte().to_string()).collect();
+        c.host_baud(run).await?;
+        return Err(Refused(format!(
+            "{pinged}; at {} the bus answers ENUM, and its roster (ids: {}) holds no servo of id {}",
+            mbaud(at),
+            if ids.is_empty() {
+                "none".into()
+            } else {
+                ids.join(", ")
+            },
+            id.as_byte()
+        )));
+    }
+    Ok((at != run).then_some(at))
+}
+
+/// The servo [`boot`] found at `at` moved back to the run's rate, volatile:
+/// one write at `at`, never retried, and the reunion ping at the run's rate
+/// is the verdict (protocol sec 8).
+async fn home<P: Pipe>(
+    c: &mut Client<P>,
+    id: Id,
+    at: Option<BaudRate>,
+    run: u32,
+    steps: &mut Vec<Step>,
+) -> Result<(), Refused> {
+    let (Some(at), Some(run)) = (at, BaudRate::from_hz(run)) else {
+        return Ok(());
+    };
+    let roster = mgmt::set_baud(c, &[id], run).await?;
+    if roster.iter().all(|(_, alive)| *alive) {
+        steps.push(Step::Moved { at, run });
+        return Ok(());
+    }
+    Err(Refused(format!(
+        "after the reboot the servo answers at {}, its saved baud; moved to {}, volatile, it does not answer there: `osc discover` finds the rate it answers at",
+        mbaud(at),
+        mbaud(run)
+    )))
+}
+
 pub(crate) async fn reboot<P: Pipe>(
     c: &mut Client<P>,
     id: Id,
     steps: &mut Vec<Step>,
-) -> Result<(), Error> {
-    mgmt::reboot(c, id).await?;
-    await_boot(c, id).await?;
+) -> Result<(), Refused> {
+    let run = c.info().bps;
+    let at = boot(c, id).await?;
     steps.push(Step::Rebooted);
-    Ok(())
+    home(c, id, at, run, steps).await
 }
 
 /// The refusal of a verb that had written: the servo is rebooted onto its
-/// saved state.
+/// saved state, which the refusal says, so no [`Step::Rebooted`] is kept.
 async fn rebooted<P: Pipe>(
     c: &mut Client<P>,
     id: Id,
     why: Refused,
     steps: &mut Vec<Step>,
 ) -> Refused {
-    match reboot(c, id, steps).await {
+    let run = c.info().bps;
+    let back = match boot(c, id).await {
+        Ok(at) => home(c, id, at, run, steps).await,
+        Err(e) => Err(e),
+    };
+    match back {
         Ok(()) => Refused(format!(
             "{why}\nrebooted: the servo is back on its saved state"
         )),
@@ -556,13 +661,13 @@ async fn rebooted<P: Pipe>(
     }
 }
 
-/// Make the servo equal the set, volatile, then stamp it. Refused with
+/// Make the servo equal the set, volatile. Refused with
 /// nothing written unless torque is off, every field of the set is one
 /// the servo lets a host write and this tool writes, and the table can be
 /// written. Then the slots, the stops, the table, the other fields that
 /// differ in table order, each read back, a field the servo refuses tried
-/// once more after the rest; the whole state read back must be the set
-/// before it is stamped. A refusal after the first write reboots the
+/// once more after the rest; the whole state read back must be the set.
+/// A refusal after the first write reboots the
 /// servo onto its saved state. `points` are the table's when the set's
 /// is LIVE.
 pub async fn install<P: Pipe>(
@@ -575,6 +680,12 @@ pub async fn install<P: Pipe>(
 ) -> Result<(), Refused> {
     let state = state::read(c, id, d).await?;
     let p = plan(set, &state, d, points)?;
+    steps.extend(
+        set.values()
+            .into_iter()
+            .filter(|(name, _)| set::retired(name))
+            .map(|(name, _)| Step::Retired(name.to_owned())),
+    );
     let mut written = false;
     match apply(c, id, d, set, p, steps, &mut written).await {
         Ok(()) => Ok(()),
@@ -586,7 +697,8 @@ pub async fn install<P: Pipe>(
 /// Reboot the servo onto its stored state and keep the record of it in
 /// [`STORED`], which must read back the same before anything else is
 /// written: the state a save, and a tune that ends without a set, go back
-/// to. The stored state as read.
+/// to. The stored state as read at the baud it boots on, before any move
+/// back to the run's rate.
 pub async fn backup<P: Pipe>(
     c: &mut Client<P>,
     id: Id,
@@ -594,8 +706,12 @@ pub async fn backup<P: Pipe>(
     sink: &mut dyn Sink,
     steps: &mut Vec<Step>,
 ) -> Result<State, Refused> {
-    reboot(c, id, steps).await?;
-    let stored = state::read(c, id, d).await?;
+    let run = c.info().bps;
+    let at = boot(c, id).await?;
+    steps.push(Step::Rebooted);
+    let stored = state::read(c, id, d).await;
+    home(c, id, at, run, steps).await?;
+    let stored = stored?;
     let mut bytes =
         serde_json::to_vec_pretty(&stored.record(d)).map_err(|e| Refused(e.to_string()))?;
     bytes.push(b'\n');
@@ -616,7 +732,8 @@ pub async fn backup<P: Pipe>(
 
 /// Put the servo back on its stored state by a reboot, which writes no
 /// field, then read it against `stored`, the state [`backup`] kept: a
-/// line a difference, none when it is that state.
+/// line a difference, none when it is that state. The read comes before
+/// any move back to the run's rate, so the volatile baud is no difference.
 pub async fn put_back<P: Pipe>(
     c: &mut Client<P>,
     id: Id,
@@ -624,9 +741,13 @@ pub async fn put_back<P: Pipe>(
     stored: &State,
     steps: &mut Vec<Step>,
 ) -> Result<Vec<String>, Refused> {
-    reboot(c, id, steps).await?;
-    let now = state::read(c, id, d).await?;
-    if now.record(d)["hash"] == stored.record(d)["hash"] {
+    let run = c.info().bps;
+    let at = boot(c, id).await?;
+    steps.push(Step::Rebooted);
+    let now = state::read(c, id, d).await;
+    home(c, id, at, run, steps).await?;
+    let now = now?;
+    if now.hash(d) == stored.hash(d) && now.settings_said() == stored.settings_said() {
         return Ok(Vec::new());
     }
     let mut out: Vec<String> = d
@@ -651,18 +772,18 @@ pub async fn put_back<P: Pipe>(
             now.points_sha1()
         ));
     }
-    if now.data_said() != stored.data_said() {
+    if now.settings_said() != stored.settings_said() {
         out.push(format!(
-            "data state: stored {}, now {}",
-            stored.data_said(),
-            now.data_said()
+            "settings: stored {}, now {}",
+            stored.settings_said(),
+            now.settings_said()
         ));
     }
     if out.is_empty() {
         out.push(format!(
-            "the state read is not the backup's: stamp stored {}, now {}",
-            stored.stamp_said(),
-            now.stamp_said()
+            "the state read is not the backup's: servo stored {}, now {}",
+            stored.hash(d),
+            now.hash(d)
         ));
     }
     Ok(out)
@@ -700,14 +821,8 @@ pub async fn save<P: Pipe>(
             sink.shown(STORED)
         )));
     }
-    let checked = check(c, id, d, set).await?;
-    if !checked.clean() {
-        let why = Refused(format!(
-            "after the install the servo is not the set (data state {}): {}",
-            checked.data,
-            checked.differences.join("; ")
-        ));
-        return Err(rebooted(c, id, why, steps).await);
+    if let Some(why) = check(c, id, d, set).await?.unsaveable() {
+        return Err(rebooted(c, id, Refused(why), steps).await);
     }
     if let Err(e) = mgmt::save(c, id).await {
         let why = Refused(format!(
@@ -724,10 +839,11 @@ pub async fn save<P: Pipe>(
     sink.write(AFTER, &bytes)?;
     steps.push(Step::After(sink.shown(AFTER)));
     let left = differences(set, &after, d);
-    if !left.is_empty() || after.data.flags != 0 {
+    if !left.is_empty() || !after.store.loaded() || after.unsaved {
         return Err(Refused(format!(
-            "after the SAVE and a reboot the servo is not the set (data state {}{}): flash holds the state {} records, no longer the old one. {put_back}; `osc save` then makes it permanent",
-            after.data_said(),
+            "after the SAVE and a reboot the servo is not the set (settings {}, unsaved {}{}): flash holds the state {} records, no longer the old one. {put_back}; `osc save` then makes it permanent",
+            after.settings_said(),
+            after.unsaved_said(),
             left.iter().map(|l| format!("; {l}")).collect::<String>(),
             sink.shown(AFTER)
         )));

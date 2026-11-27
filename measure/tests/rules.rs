@@ -83,7 +83,7 @@ const TUNING: [&str; 2] = ["pot_steady_counts_per_a", "pot_fast_counts_per_a"];
 fn rules_reproduce_the_set_of_record() {
     let set = build(&inputs());
     let record = record();
-    assert_eq!(record.fields.len(), 64);
+    assert_eq!(record.fields.len(), 63);
     let mut equal = 0;
     let mut wrong = Vec::new();
     for (name, want) in &record.fields {
@@ -98,20 +98,20 @@ fn rules_reproduce_the_set_of_record() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert_eq!(equal, 63);
+    assert_eq!(equal, 62);
     for name in TUNING {
         assert_eq!(bound(&set, name), 0);
     }
     assert_eq!(set.fields.len(), record.fields.len() + TUNING.len());
 
-    // The stamped CONFIG the bench ran (plant stamp 0xd1c4) is the set's.
+    // The CONFIG the bench ran is the set's.
     let gate: BTreeMap<String, serde_json::Value> = load("testdata/mg90-d/config-main.json");
     let mut config = 0;
     for (name, v) in gate.iter().filter(|(n, _)| *n != "source") {
         assert_eq!(Some(bound(&set, name)), v.as_i64(), "{name}");
         config += 1;
     }
-    assert_eq!(config, 40);
+    assert_eq!(config, 39);
 }
 
 /// A thermal band of record came from the winding measurement; a user
@@ -134,7 +134,7 @@ fn bands_reproduce() {
         assert_eq!(got, want.band, "{name}");
         same += want.band.is_some() as usize;
     }
-    assert_eq!(same, 25);
+    assert_eq!(same, 24);
 }
 
 #[test]
@@ -256,7 +256,7 @@ fn field_formats_match_the_descriptor() {
         fields: Vec<Field>,
     }
     const COMMS: [&str; 3] = ["id", "baud_rate_idx", "response_deadline_us"];
-    const NOT_RULES: [&str; 2] = ["plant_stamp", "adc_wide_mid_q4"];
+    const NOT_RULES: [&str; 1] = ["adc_wide_mid_q4"];
     const CONTROL_BASE: u32 = 0x180;
 
     let d: Descriptor = load("../descriptors/osc-servo/0.1.json");
@@ -266,7 +266,7 @@ fn field_formats_match_the_descriptor() {
         .filter(|f| f.access == "rw" && f.addr < CONTROL_BASE)
         .filter(|f| !COMMS.contains(&f.name.as_str()) && !NOT_RULES.contains(&f.name.as_str()))
         .collect();
-    assert_eq!(writable.len(), 66);
+    assert_eq!(writable.len(), 65);
     let all: Vec<_> = rules().collect();
     assert_eq!(all.len(), writable.len());
     for f in writable {
@@ -300,27 +300,34 @@ fn field_formats_match_the_descriptor() {
 }
 
 #[test]
-fn release_sits_under_the_continuous_current() {
+fn release_sits_under_the_yield_current() {
     let set = build(&inputs());
-    assert!(bound(&set, "stall_release_counts") < bound(&set, "i_cont_counts"));
+    assert!(bound(&set, "stall_release_counts") < bound(&set, "yield_current_counts"));
 
     for release in [350.0, 400.0] {
         let mut i = inputs();
         i.policy.stall_release_ma = Some(release);
         assert!(
-            refused(&build(&i), "stall_release_counts")
-                .contains("not under the continuous current")
+            refused(&build(&i), "stall_release_counts").contains("not under the yield current")
         );
     }
     // 0 reads as the cap.
     let mut i = inputs();
-    i.policy.i_cont_ma = Some(0.0);
+    i.policy.yield_current_ma = Some(0.0);
     i.policy.stall_release_ma = Some(400.0);
     assert_eq!(bound(&build(&i), "stall_release_counts"), 454);
 
     let mut i = inputs();
-    i.policy.i_cont_ma = None;
+    i.policy.yield_current_ma = None;
     assert!(refused(&build(&i), "stall_release_counts").contains("not bound"));
+}
+
+/// A policy file written before the rename names the yield current
+/// `i_cont_ma`; it still reads.
+#[test]
+fn a_policy_naming_the_old_key_still_reads() {
+    let p: Policy = serde_json::from_str(r#"{"i_cont_ma": 350.0}"#).expect("parses");
+    assert_eq!(p.yield_current_ma, Some(350.0));
 }
 
 #[test]

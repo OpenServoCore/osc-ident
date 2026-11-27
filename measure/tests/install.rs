@@ -6,10 +6,10 @@ mod common;
 
 use common::*;
 use futures_lite::future::block_on;
-use osc_client::data_state::{CONFIG_CORRUPT, STAMP_MISMATCH};
 use osc_client::pos_lut;
-use osc_client::stamp;
+use osc_client::store_state::{CALIB_DEFAULTS, CONFIG_DEFAULTS, UNSAVED};
 use osc_measure::install::{self, AFTER, STORED, Step, check, restore, save};
+use osc_measure::pyjson;
 use osc_measure::set::SetFile;
 use osc_measure::state::{self, Record};
 use serde_json::json;
@@ -50,6 +50,22 @@ fn install_writes_only_what_differs() {
     assert_eq!(steps, []);
     assert_eq!(writes_below(&log, CONTROL), [], "nothing written");
 
+    // A set written while the undervolt floor stood names it: the firmware
+    // has no such field, and the install says so and writes nothing.
+    let mut doc: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&text("testdata/mg90-d/constants.json")).expect("json");
+    doc["fields"].as_object_mut().expect("fields").insert(
+        "v_undervolt_counts".into(),
+        json!({"value": 922, "class": "policy", "protection": {"looser": "down"}}),
+    );
+    let old = SetFile::sealed(doc).expect("seals");
+    let (r, steps) = install_set(&mut c, &old);
+    r.expect("a set naming a retired field installs");
+    assert_eq!(steps, [Step::Retired("v_undervolt_counts".to_owned())]);
+    assert_eq!(writes_below(&log, CONTROL), [], "nothing written");
+    let checked = block_on(check(&mut c, ID, &descriptor(), &old)).expect("check");
+    assert!(checked.clean(), "{:?}", checked.differences);
+
     let mut i = inputs();
     i.policy.velocity_limit_deg_s = Some(150.0);
     let set = rules_set(&i, &table());
@@ -57,10 +73,10 @@ fn install_writes_only_what_differs() {
     let (r, steps) = install_set(&mut c, &set);
     r.expect("one plant field installs");
     assert_eq!(wrote(&steps), ["velocity_limit_cps"]);
-    assert!(matches!(steps.last(), Some(Step::Stamped(_))));
     assert_eq!(
         writes_below(&log, CONTROL),
-        [field_addr("velocity_limit_cps"), field_addr("plant_stamp")]
+        [field_addr("velocity_limit_cps")],
+        "the field alone: nothing is stamped"
     );
     assert_eq!(
         read_u16(&mut c, "velocity_limit_cps") as i64,
@@ -151,29 +167,37 @@ fn every_write_is_read_back() {
     assert!(wrote(&steps).iter().any(|w| w == "table"));
 }
 
+/// An install lands volatile: the table LIVE, the check clean, and the
+/// servo unsaved. The check names the servo by its fingerprint, the hash
+/// of its state record, which moves with any byte of the set.
 #[test]
-fn the_table_lands_live_and_the_stamp_matches() {
+fn the_table_lands_live_and_the_install_reads_unsaved() {
     let (mut c, _) = seeded();
     let rec = record();
+    let d = descriptor();
+    let before = block_on(check(&mut c, ID, &d, &rec)).expect("check");
+    assert!(!before.unsaved, "the seed is saved");
     let (r, steps) = install_set(&mut c, &rec);
     r.expect("installs");
-    let d = descriptor();
+    assert!(wrote(&steps).iter().any(|w| w == "table"));
     let lut = block_on(pos_lut::read(&mut c, ID, &d)).expect("lut");
     assert!(lut.live());
     assert_eq!(lut.points, table().points);
-    let v = block_on(stamp::verdict(&mut c, ID, &d)).expect("verdict");
-    assert!(v.matches());
-    // The bench servo's stored set of record carries this stamp.
-    assert_eq!(v.stored, 0xd1c4);
-    assert_eq!(steps.last(), Some(&Step::Stamped(0xd1c4)));
     let checked = block_on(check(&mut c, ID, &d, &rec)).expect("check");
     assert!(
         checked.clean(),
         "{:?} {}",
         checked.differences,
-        checked.data
+        checked.settings
     );
-    assert_eq!(checked.stamp, "0xd1c4 = live set");
+    assert!(checked.unsaved, "installed, not saved");
+    let state = block_on(state::read(&mut c, ID, &d)).expect("state");
+    assert_eq!(checked.servo, state.hash(&d));
+    assert_eq!(checked.servo, state.record(&d)["hash"]);
+    assert_eq!(checked.servo.len(), 64);
+    assert_ne!(checked.servo, before.servo, "the set moved the bytes");
+    let again = block_on(check(&mut c, ID, &d, &rec)).expect("check");
+    assert_eq!(again.servo, checked.servo, "a read moves nothing");
 }
 
 #[test]
@@ -257,7 +281,7 @@ fn save_writes_the_backup_before_anything_else() {
         checked.clean(),
         "the set boots: {:?} {}",
         checked.differences,
-        checked.data
+        checked.settings
     );
 
     // And the backup puts the old state back.
@@ -276,6 +300,88 @@ fn save_writes_the_backup_before_anything_else() {
         block_on(state::read(&mut c, ID, &d)).expect("state").raw,
         before.raw
     );
+}
+
+/// A servo never saved boots both images on their defaults, which only the
+/// SAVE clears: the check before it is the set landed, and after it the
+/// servo boots the set, both images loaded, nothing unsaved.
+#[test]
+fn save_on_a_factory_fresh_servo_saves_and_boots_clean() {
+    let (mut c, log) = factory();
+    let d = descriptor();
+    let rec = record();
+    let fresh = block_on(state::read(&mut c, ID, &d)).expect("state");
+    assert_eq!(
+        fresh.store.status & (CONFIG_DEFAULTS | CALIB_DEFAULTS),
+        CONFIG_DEFAULTS | CALIB_DEFAULTS,
+        "{}",
+        fresh.settings_said()
+    );
+    let mut sink = LogSink {
+        files: Default::default(),
+        log: log.clone(),
+        fail: false,
+    };
+    let mut steps = Vec::new();
+    block_on(save(
+        &mut c,
+        ID,
+        &d,
+        &rec,
+        Some(&table().points),
+        &mut sink,
+        &mut steps,
+    ))
+    .unwrap_or_else(|e| panic!("the save lands: {e}"));
+    let saves = log
+        .borrow()
+        .iter()
+        .filter(|e| **e == Ev::Mgmt(osc_client::MgmtOp::Save as u8))
+        .count();
+    assert_eq!(saves, 1);
+    assert!(steps.contains(&Step::Saved), "{steps:?}");
+    let stored: serde_json::Value = serde_json::from_slice(&sink.files[STORED]).expect("json");
+    assert_eq!(stored["settings"], "defaults: CONFIG, CALIB");
+
+    block_on(osc_client::mgmt::reboot(&mut c, ID)).expect("reboot");
+    let checked = block_on(check(&mut c, ID, &d, &rec)).expect("check");
+    assert!(
+        checked.clean(),
+        "the set boots: {:?} {}",
+        checked.differences,
+        checked.settings
+    );
+    assert_eq!(checked.settings, "loaded");
+    assert!(!checked.unsaved);
+    let after: serde_json::Value = serde_json::from_slice(&sink.files[AFTER]).expect("json");
+    assert_eq!(checked.servo, after["hash"], "the state the SAVE left");
+}
+
+/// The check before the SAVE refuses a set that did not land, never a
+/// stored state or a refused mode: both are information.
+#[test]
+fn the_check_before_a_save_refuses_only_a_set_that_did_not_land() {
+    let checked = |differences: Vec<String>, settings: &str, refused: &str| install::Checked {
+        differences,
+        unowned: vec![],
+        settings: settings.into(),
+        refused: refused.into(),
+        unsaved: true,
+        servo: "0".repeat(64),
+    };
+    for (settings, refused) in [
+        ("loaded", "none"),
+        ("defaults: CONFIG, CALIB", "Current, Velocity, Position"),
+        ("defaults: CONFIG", "none"),
+    ] {
+        let c = checked(vec![], settings, refused);
+        assert!(c.clean(), "{settings}");
+        assert_eq!(c.unsaveable(), None, "{settings}");
+    }
+    let c = checked(vec!["v_kp_q88: servo 70, set 97".into()], "loaded", "none");
+    assert!(!c.clean());
+    let why = c.unsaveable().expect("refused");
+    assert!(why.ends_with(": v_kp_q88: servo 70, set 97"), "{why}");
 }
 
 #[test]
@@ -308,14 +414,17 @@ fn a_refusal_after_the_first_write_reboots_to_the_saved_state() {
         "{e}"
     );
     assert_eq!(wrote(&steps).first().map(String::as_str), Some("raw_min"));
-    assert_eq!(steps.last(), Some(&Step::Rebooted));
+    assert!(
+        !steps.contains(&Step::Rebooted),
+        "the refusal says the reboot, once: {steps:?}"
+    );
     assert_eq!(read_u16(&mut c, "raw_min"), 82);
     let checked = block_on(check(&mut c, ID, &d, &record())).expect("check");
     assert!(
         checked.clean(),
         "{:?} {}",
         checked.differences,
-        checked.data
+        checked.settings
     );
 }
 
@@ -433,8 +542,8 @@ fn the_tool_has_no_factory_path() {
         }
     }
 
-    // A servo whose saved settings are corrupt, the one state only that
-    // wipe clears, is refused by every write verb, nothing written.
+    // A servo whose saved settings are unreadable runs on its defaults and
+    // is written like any: no verb refuses on the stored state, none wipes.
     let (mut c, log) = on_record();
     let d = descriptor();
     let backup = serde_json::to_string(
@@ -446,32 +555,93 @@ fn the_tool_has_no_factory_path() {
     c.pipe_mut()
         .inner
         .sim_mut()
-        .servo_table_mut(0, |t| t.telemetry.mode.data_flags |= CONFIG_CORRUPT);
+        .servo_table_mut(0, |t| t.telemetry.common.status_flags |= CONFIG_DEFAULTS);
     let s = block_on(state::read(&mut c, ID, &d)).expect("state");
-    assert_eq!(s.data.flags & CONFIG_CORRUPT, CONFIG_CORRUPT);
+    assert_eq!(s.store.status & CONFIG_DEFAULTS, CONFIG_DEFAULTS);
     log.borrow_mut().clear();
     let mut i = inputs();
     i.policy.velocity_limit_deg_s = Some(150.0);
     let (r, _) = install_set(&mut c, &rules_set(&i, &table()));
-    let refusals = [
-        r.expect_err("install"),
-        block_on(save(
-            &mut c,
-            ID,
-            &d,
-            &record(),
-            Some(&table().points),
-            &mut osc_measure::sink::MemSink::default(),
-            &mut Vec::new(),
-        ))
-        .expect_err("save"),
-        block_on(restore(&mut c, ID, &d, &backup, json!({}), &mut Vec::new()))
-            .expect_err("restore"),
-    ];
-    for e in refusals {
-        assert!(e.0.contains("`osc recover`"), "{e}");
-    }
-    assert_eq!(writes_below(&log, CONTROL), []);
+    r.expect("install");
+    block_on(restore(&mut c, ID, &d, &backup, json!({}), &mut Vec::new())).expect("restore");
     assert!(log.borrow().iter().all(|e| !matches!(e, Ev::Mgmt(_))));
-    assert_eq!(s.data.flags & STAMP_MISMATCH, 0);
+    let s = block_on(state::read(&mut c, ID, &d)).expect("state");
+    assert_eq!(
+        s.store.status & CONFIG_DEFAULTS,
+        CONFIG_DEFAULTS,
+        "information"
+    );
+    assert_eq!(
+        s.store.status & UNSAVED,
+        UNSAVED,
+        "the restore wrote, unsaved"
+    );
+}
+
+/// A record kept while servos carried a plant stamp (CALIB layout 7: a
+/// `stamp` line and `plant_stamp` among its fields, both under its hash)
+/// still restores: it reads under the hash it was written with, the
+/// register no servo has any more is never written, and a register read
+/// under its old name lands under today's.
+#[test]
+fn a_record_from_a_stamped_servo_still_restores() {
+    let (mut c, log) = on_record();
+    let d = descriptor();
+    let mut doc = block_on(state::read(&mut c, ID, &d))
+        .expect("state")
+        .record(&d);
+    let m = doc.as_object_mut().expect("object");
+    m.remove("unsaved");
+    m.remove("settings");
+    m.remove("refused_modes");
+    m.remove("hash");
+    m.insert("stamp".into(), json!("0xd1c4 = live set"));
+    m.insert("data_state".into(), json!("clean"));
+    m["fields"]
+        .as_object_mut()
+        .expect("fields")
+        .insert("plant_stamp".into(), json!(53700));
+    m["writable"]
+        .as_array_mut()
+        .expect("writable")
+        .push(json!("plant_stamp"));
+    let fields = m["fields"].as_object_mut().expect("fields");
+    let held = fields.remove("yield_current_counts").expect("held");
+    fields.insert("i_cont_counts".into(), held.clone());
+    for name in m["writable"].as_array_mut().expect("writable") {
+        if name == "yield_current_counts" {
+            *name = json!("i_cont_counts");
+        }
+    }
+    let old_hash = pyjson::hash(&json!({
+        "addr": doc["addr"],
+        "raw": doc["raw"],
+        "pos_table": {"state": doc["pos_table"]["state"], "points_sha1": doc["pos_table"]["points_sha1"]},
+        "wide_codes": doc["wide_codes"],
+        "stamp": doc["stamp"],
+        "data_state": doc["data_state"],
+    }));
+    let mut bad = doc.clone();
+    bad["hash"] = json!(state::state_hash(&doc));
+    assert!(Record::parse(&bad.to_string()).is_err(), "not its hash");
+    doc["hash"] = json!(old_hash);
+    let r = Record::parse(&doc.to_string()).expect("the old record reads");
+    let adopted = r.adopted(json!({})).expect("adopted");
+    assert!(adopted.value("plant_stamp").is_none(), "never written");
+    assert!(adopted.value("i_cont_counts").is_none());
+    assert_eq!(
+        adopted.value("yield_current_counts"),
+        Some(&held),
+        "today's name"
+    );
+    log.borrow_mut().clear();
+    block_on(restore(
+        &mut c,
+        ID,
+        &d,
+        &doc.to_string(),
+        json!({}),
+        &mut Vec::new(),
+    ))
+    .expect("restores");
 }

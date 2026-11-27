@@ -170,10 +170,24 @@ pub fn writes_below(log: &Log, end: u16) -> Vec<(u16, u16)> {
 }
 
 /// A servo as it leaves the calibration bench (the client's seed): SAVEd,
-/// stamped, data state clean.
+/// data state clean.
 pub fn seeded() -> (Client<Spy>, Log) {
     let mut inner = FakePipe::new(BaudRate::B1000000, &[1]);
     inner.seed_calibrated(0);
+    let log = Log::default();
+    let c = block_on(Client::connect(Spy {
+        inner,
+        log: log.clone(),
+    }))
+    .expect("connect");
+    (c, log)
+}
+
+/// A servo off the line, never saved: board data only, its data state
+/// every reason of a never-saved, never-identified servo.
+pub fn factory() -> (Client<Spy>, Log) {
+    let mut inner = FakePipe::new(BaudRate::B1000000, &[1]);
+    inner.seed_board(0);
     let log = Log::default();
     let c = block_on(Client::connect(Spy {
         inner,

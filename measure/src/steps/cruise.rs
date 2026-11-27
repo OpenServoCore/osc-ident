@@ -1,5 +1,5 @@
 //! The cruise step: the running friction line from closed-loop Velocity
-//! cruises at mid travel, on the installed, stamped set, the line the
+//! cruises at mid travel, on the installed set, the line the
 //! velocity loop's friction feed-forward has to match ([`crate::fit::cruise`]).
 //! It changes no constant; it reads, cruises and fits.
 //!
@@ -49,8 +49,8 @@
 
 use std::time::Duration;
 
-use osc_client::data_state::{self, fault};
 use osc_client::pipe::Pipe;
+use osc_client::store_state::fault;
 use serde_json::{Map, Value, json};
 
 use super::runway::GUARD_COUNTS;
@@ -557,18 +557,7 @@ async fn read_word<P: Pipe>(rig: &mut Rig<'_, P>, name: &str) -> Result<u16, Ref
 
 async fn before<P: Pipe>(rig: &mut Rig<'_, P>, i: &CruiseInputs<'_>) -> Result<Before, Refused> {
     let (line, state) = verify::admit(rig.c, rig.id, rig.d).await?;
-    if state.stamp.stored == osc_client::stamp::UNSTAMPED || !state.stamp.matches() {
-        return Err(Refused(format!(
-            "the stamp says {}: the live set is not the one installed and stamped, and the closed loop would run on constants that do not belong together; install the set (`osc-ident install`) first",
-            state.stamp_said()
-        )));
-    }
-    if !data_state::allows(state.data.flags, true) {
-        return Err(Refused(format!(
-            "the servo's data state is {}: it refuses the closed loops, so no cruise runs",
-            state.data_said()
-        )));
-    }
+    verify::belt(&state, rig.d, &["Position", "Velocity"])?;
     let mode = |name: &str| mode_value(rig.d, name).map_err(|h| Refused(h.why()));
     let (position_mode, velocity_mode) = (mode("Position")?, mode("Velocity")?);
     let n = |name: &str| num(&state, rig.d, name);
@@ -1263,14 +1252,8 @@ fn judge(b: &Before, found: &Found, taken: &[Taken]) -> Judged {
 /// What to do when a check refuses the step.
 pub fn advice(name: &str) -> &'static str {
     match name {
-        fit::SPEEDS | fit::RESIDUALS => {
-            "too few speeds held a steady cruise, or the line does not hold them: check that the horn turns freely, then run the step again"
-        }
-        fit::LOWEST => {
-            "no slow cruise held steady, so the offset would be an extrapolation: check that the horn turns freely, then run the step again"
-        }
-        fit::DIRECTIONS => {
-            "the two directions read different currents: check that nothing drags on the horn, then run the step again"
+        fit::RESIDUALS => {
+            "under two speeds held a steady cruise, so no line: check that the horn turns freely, then run the step again"
         }
         _ => "check the servo, then run the step again",
     }
@@ -1653,8 +1636,6 @@ fn result_json(
             "steady_cut": fit::STEADY_CUT, "travel_counts": fit::TRAVEL_COUNTS,
             "speed_window_min_s": fit::SPEED_WINDOW_MIN_S, "speed_tol": fit::SPEED_TOL,
             "copper_per_c": fit::COPPER_PER_C, "kept_min_s": fit::KEPT_MIN_S, "steady_top_pct": fit::STEADY_TOP_PCT,
-            "speeds_min": fit::SPEEDS_MIN,
-            "low_share_max": fit::LOW_SHARE_MAX, "residual_max_ma": fit::RESIDUAL_MAX_MA, "dirs_max_ma": fit::DIRS_MAX_MA, "dirs_speeds_min": fit::DIRS_SPEEDS_MIN,
         },
         "enable_goal_counts": found.goal0,
         "fault": found.fault,

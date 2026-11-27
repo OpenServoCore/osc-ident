@@ -12,6 +12,13 @@ pub struct Board {
     /// so a measured supply is reported and never written.
     pub vdd_mv: f64,
     pub oc_trip_ma: f64,
+    /// The overcurrent detector's window, us: a board fact a policy no
+    /// longer states.
+    #[serde(default)]
+    pub oc_trip_us: Option<f64>,
+    /// The supply's source resistance the rail fold is designed for: the
+    /// board's default, which the image seeds the fold's slope from.
+    pub rail_source_mohm: f64,
     pub ntc_site: NtcSite,
     /// The board NTC's fixed-point quadratic as the CALIB words hold it.
     pub ntc_curve: NtcCurve,
@@ -22,9 +29,27 @@ pub struct Board {
     /// The bridge's slow-decay edges a shunt burst is read by.
     #[serde(default)]
     pub burst_edges: Option<BurstEdges>,
+    /// The window's own `V_on / i` over the 100 % one, which a seated
+    /// burst's R and L are divided by.
+    #[serde(default)]
+    pub window_scale: Option<f64>,
+    /// The tap difference at zero volts in the driven frame, counts: a
+    /// seated burst's volts are read over it.
+    #[serde(default)]
+    pub terminal_offset_counts: Option<f64>,
     /// What the window-term fit reads a crest shunt sample by.
     #[serde(default)]
     pub window_read: Option<WindowRead>,
+}
+
+impl Board {
+    /// What a tuning policy resolves from.
+    pub fn facts(&self) -> osc_ident_inputs::BoardFacts {
+        osc_ident_inputs::BoardFacts {
+            tick_hz: self.tick_hz,
+            oc_trip_us: self.oc_trip_us,
+        }
+    }
 }
 
 /// The crest sample's place, the loop the winding decays through between

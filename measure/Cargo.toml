@@ -8,6 +8,7 @@ license     = "MIT OR Apache-2.0"
 [dependencies]
 flate2         = { version = "1", default-features = false, features = ["rust_backend"] }
 osc-client     = { git = "https://github.com/OpenServoCore/osc-client", branch = "main", default-features = false }
+osc-ident-inputs = { path = "../inputs" }
 osc-protocol   = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main" }
 osc-servo-core = { git = "https://github.com/OpenServoCore/osc-servo-core", branch = "main" }
 serde          = { version = "1", features = ["derive"] }
@@ -18,3 +19,4 @@ sha2           = "0.10"
 [dev-dependencies]
 futures-lite = "2"
 osc-client   = { git = "https://github.com/OpenServoCore/osc-client", branch = "main", default-features = false, features = ["fake-adapter"] }
+osc-ident-inputs = { path = "../inputs", features = ["json"] }

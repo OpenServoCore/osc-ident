@@ -53,8 +53,9 @@ pub fn servo(state: &State, d: &Descriptor, line: &Line) -> Map<String, Value> {
         "plant".into(),
         json!({
             "lut_state": state.table_state(),
-            "stamp": state.stamp_said(),
-            "data_state": state.data_said(),
+            "servo": state.hash(d),
+            "settings": state.settings_said(),
+            "refused_modes": state.refused_said(),
         }),
     );
     m.insert("sense".into(), Value::Object(sense));
