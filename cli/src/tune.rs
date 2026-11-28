@@ -88,7 +88,7 @@ mod tests {
     use osc_measure::guard::{Exit, Way};
     use osc_measure::scorecard::{self as sc, Lin};
     use osc_measure::state;
-    use osc_measure::steps::{Check, Ended, Verdict};
+    use osc_measure::steps::{Check, Ended, Unit, Verdict};
 
     use super::*;
 
@@ -418,6 +418,13 @@ mod tests {
         let mut host = crate::host(&mut fs, &stop);
         host.feed = &feed;
         let check = async |rig: &mut Rig<'_, Spy>, _: &VerifyInputs<'_>| {
+            for at in 1..=2 {
+                (rig.tell)(Unit {
+                    at,
+                    of: 2,
+                    what: "move",
+                });
+            }
             verified(rig, Way::Refused, &[sc::QUIET])
         };
         let (_, accepted) = block_on(of::tune_with(
@@ -432,11 +439,23 @@ mod tests {
         ))
         .expect("runs");
         assert!(!accepted);
+        let unit = |at| Progress::Unit {
+            step: "tune",
+            at,
+            of: 2,
+            what: "move",
+        };
         let tries: Vec<Progress> = (1..=3)
-            .map(|at| Progress::Try {
-                step: "tune",
-                at,
-                of: 3,
+            .flat_map(|at| {
+                [
+                    Progress::Try {
+                        step: "tune",
+                        at,
+                        of: 3,
+                    },
+                    unit(1),
+                    unit(2),
+                ]
             })
             .collect();
         assert_eq!(told.take(), tries);
@@ -612,9 +631,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A tune a page runs says the CLI's lines but the command that stores
+    /// the accepted set: a page has no command line.
+    #[test]
+    fn a_tune_on_a_page_names_no_command() {
+        let dir = scratch("tune-page");
+        let out = dir.join("run");
+        let script = vec![(Way::Refused, vec![sc::REST]), (Way::Done, vec![])];
+        let (mut c, _) = servo(Box::new(|_, _| {}));
+        let (cli, _) = run_scripted(&mut c, &out, 4, script.clone()).expect("runs");
+        std::fs::remove_dir_all(&out).expect("a new folder for the page's");
+        let (mut c, _) = servo(Box::new(|_, _| {}));
+        let stop = AtomicBool::new(false);
+        let mut fs = Fs;
+        let mut host = crate::host(&mut fs, &stop);
+        host.tool = "osc-client-web-ident test";
+        let mut at = 0;
+        let check = async |rig: &mut Rig<'_, Spy>, _: &VerifyInputs<'_>| {
+            let (way, failed) = script[at.min(script.len() - 1)].clone();
+            at += 1;
+            verified(rig, way, &failed)
+        };
+        let (page, accepted) = block_on(of::tune_with(
+            &mut c,
+            ID,
+            &descriptor(),
+            &mut host,
+            &testdata("mg90-d"),
+            &out,
+            4,
+            check,
+        ))
+        .expect("runs");
+        assert!(accepted);
+        let store = |l: &String| l.starts_with("to store it: osc-ident ");
+        assert_eq!(cli.iter().filter(|l| store(l)).count(), 1, "{cli:?}");
+        let want: Vec<String> = cli.iter().filter(|l| !store(l)).cloned().collect();
+        assert_eq!(page, want);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A field the rules store at a bound is said in the tune's lines,
-    /// under the starting gain: a move speed at the ceiling in deg/s lands
-    /// a count over the ceiling, which rounds down.
+    /// under the starting gain: the record's stops clamp the rated window,
+    /// and a move speed at the ceiling in deg/s lands a count over the
+    /// ceiling, which rounds down.
     #[test]
     fn a_field_stored_at_a_bound_is_said_in_the_tunes_lines() {
         let dir = scratch("tune-clamp");
@@ -640,9 +700,14 @@ mod tests {
             run_scripted_on(&mut c, &inputs, &out, 1, vec![(Way::Done, vec![])]).expect("runs");
         assert!(accepted, "{lines:?}");
         assert!(lines[0].starts_with("starting gain: "), "{lines:?}");
+        let window = "soft limits: the rated travel, 180 deg, is over the stops' 184.33 deg less 2.50 deg at each end: the window is clamped to 179.33 deg, centered on the stops";
         assert_eq!(
-            lines[1],
-            "velocity_limit_cps: the move speed gives 8051 count/s, over speed_ceiling_cps 8050, where it cannot act: stored as 8050"
+            lines[1..4],
+            [
+                format!("pos_min_soft_counts: {window}"),
+                format!("pos_max_soft_counts: {window}"),
+                "velocity_limit_cps: the move speed gives 8051 count/s, over speed_ceiling_cps 8050, where it cannot act: stored as 8050".to_string()
+            ]
         );
         let set = files::set(&out.join("set.json")).expect("set");
         assert_eq!(set.value("velocity_limit_cps"), Some(&8050.into()));
@@ -787,7 +852,9 @@ mod tests {
             .sim_mut()
             .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0);
 
-        // the bench servo's run gathered: its nominal scales move protections
+        // the bench servo's run gathered on a table step that read the
+        // record's own table, its stops and scale: its nominal sense scales
+        // move protections
         let run_dir = dir.join("bench-run");
         std::fs::create_dir_all(run_dir.join("results")).expect("mkdir");
         files::step_0(&run_dir);
@@ -798,6 +865,18 @@ mod tests {
             )
             .expect("copy");
         }
+        let json = |p: &Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(p).expect("read")).expect("json")
+        };
+        let record = json(&testdata("mg90-d/pos_lut.json"));
+        let mut tabled = json(&testdata("gather/table.json"));
+        tabled["points_by_page"] = record["points_by_page"].clone();
+        tabled["scale"]["counts_per_deg"] = record["target"]["counts_per_deg"].clone();
+        for (side, at) in [("low", 82), ("high", 3792)] {
+            tabled["stops"][side]["pin_raw"] = at.into();
+            tabled["stops"][side]["contact_counts"] = at.into();
+        }
+        std::fs::write(run_dir.join("results/table.json"), tabled.to_string()).expect("table");
         let inputs = dir.join("inputs");
         crate::gather::gather(
             &run_dir,
@@ -812,8 +891,11 @@ mod tests {
         let (lines, accepted) = run_scripted_on(&mut c, &inputs, &out, 6, script).expect("runs");
         let text = lines.join("\n");
         assert!(accepted, "{text}");
+        // the table's scale is the record's, so the stall speed in counts
+        // stays put
         let installed: Vec<&str> = [
-            "stall_omega_max_cps",
+            "pos_min_soft_counts",
+            "pos_max_soft_counts",
             "yield_current_counts",
             "rail_fold_q8",
         ]
@@ -822,9 +904,10 @@ mod tests {
         .collect();
         assert_eq!(
             installed.len(),
-            3,
+            4,
             "the install's lines name each move: {text}"
         );
+        assert!(!text.contains("stall_omega_max_cps: "), "{text}");
         let save = format!(
             "to store it: osc-ident --id 1 save --set {}",
             out.join("set.json").display()

@@ -449,6 +449,37 @@ mod tests {
                 lines: vec![last.clone()]
             })
         );
+        let mut step = "";
+        let mut units = Vec::new();
+        for p in &told {
+            match p {
+                Progress::Started { step: s } => step = s,
+                Progress::Ended { .. } => step = "",
+                Progress::Unit {
+                    step: s, at, of, ..
+                } => {
+                    assert_eq!(*s, step, "a unit between its step's start and end");
+                    units.push((*s, *at, *of));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(units, [("rest", 1, 2), ("rest", 2, 2), ("probe", 1, 17)]);
+    }
+
+    /// A page has no command line: the run's lines name no command of the
+    /// CLI's, and the run that stops at the probe says so without the one
+    /// that runs it again.
+    #[test]
+    fn the_lines_name_no_command() {
+        let (o, _, _) = entry(None);
+        assert!(
+            !o.lines.iter().any(|l| l.contains("osc-ident --id")),
+            "{:?}",
+            o.lines
+        );
+        let stops = "the run stops: not every step was accepted, so nothing is gathered or tuned";
+        assert!(o.lines.iter().any(|l| l == stops), "{:?}", o.lines);
     }
 
     /// The stop raised as the probe starts, as Cancel raises it: the probe
