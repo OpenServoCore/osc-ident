@@ -90,7 +90,7 @@ pub fn descriptor() -> Descriptor {
     Descriptor::parse(
         &std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../descriptors/osc-servo/0.1.json"
+            "/../descriptors/osc-servo/0.2.json"
         ))
         .expect("descriptor"),
     )
@@ -442,7 +442,7 @@ pub fn motor_servo(
     let (goal, torque, chunk0) = (
         addr(&d, "goal_duty"),
         addr(&d, "torque_enable"),
-        addr(&d, "chunk0_addr"),
+        addr(&d, "tel_chunk0_addr"),
     );
     let (rows, states) = motor.run(x, 0.0, 0, 0, 0, None);
     let plant = Rc::new(RefCell::new(Plant {

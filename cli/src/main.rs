@@ -44,7 +44,7 @@ use crate::files::Fs;
 use crate::steps::Load;
 
 /// The table layouts this tool knows, compiled from the checked-in export.
-const DESCRIPTORS: &[&str] = &[include_str!("../../../descriptors/osc-servo/0.1.json")];
+const DESCRIPTORS: &[&str] = &[include_str!("../../../descriptors/osc-servo/0.2.json")];
 
 #[derive(Parser, Debug)]
 #[command(
@@ -433,6 +433,9 @@ async fn connect(baud: &str, id: Id) -> Result<(Client<NusbPipe>, Descriptor)> {
     }
     let d = match reg.select(ping.model, ping.fw) {
         Selection::Exact(d) | Selection::OlderMinor(d) => d.clone(),
+        Selection::Incompatible { .. } if !osc_client::layout_matches(ping.fw) => {
+            bail!("{}", Error::Layout { fw: ping.fw })
+        }
         _ => bail!(
             "no descriptor of this tool is the servo's (model {:#06x}, fw {:#06x})",
             ping.model,
@@ -749,6 +752,7 @@ mod tests {
     use clap::CommandFactory;
     use osc_client::fake::FakePipe;
     use osc_measure::set::{SetFile, TableFile};
+    use osc_servo_core::regions::control::addr::lifecycle::TORQUE_ENABLE;
 
     fn testdata(rel: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -868,7 +872,8 @@ mod tests {
         let dir = scratch("rules");
         // the record's inputs, its soft pair 314 / 3560 stated as the soft
         // travel centered between its stops, where the rated 180 deg would
-        // set 126 / 3748
+        // set 132 / 3742; its angle map put 0 deg at the clockwise stop,
+        // which no policy states now: the rules put it at the center
         let inputs = dir.join("inputs");
         std::fs::create_dir_all(&inputs).expect("mkdir");
         for f in std::fs::read_dir(testdata("")).expect("testdata") {
@@ -911,12 +916,20 @@ mod tests {
         block_on(mgmt::save(&mut c, id)).expect("save");
         block_on(mgmt::reboot(&mut c, id)).expect("reboot");
 
-        assert!(
-            block_on(check(&mut c, id, &d, &out)).expect("check"),
-            "clean"
+        let ours = files::set(&out).expect("our set");
+        let checked = block_on(install::check(&mut c, id, &d, &ours)).expect("check");
+        assert_eq!(
+            checked.differences,
+            [
+                "angle_min_cdeg: servo 0, set -9217",
+                "angle_max_cdeg: servo 18433, set 9217"
+            ]
+        );
+        assert_eq!(
+            checked.center,
+            "center: the servo's 0 deg at 82.0 table counts, raw 82.0; the set's at 1937.0, raw 1963.1"
         );
         assert!(block_on(check(&mut c, id, &d, &testdata("constants.json"))).expect("check"));
-        let ours = files::set(&out).expect("our set");
         assert_eq!(ours.table(), record.table());
         assert_eq!(ours.values().len() + 1, record.values().len());
 
@@ -932,7 +945,17 @@ mod tests {
             &mut steps,
         ))
         .expect("installs");
-        assert_eq!(steps, [], "the servo already holds it");
+        let wrote: Vec<String> = steps.iter().map(ToString::to_string).collect();
+        assert!(
+            wrote.len() == 2
+                && wrote[0].contains("angle_min_cdeg")
+                && wrote[1].contains("angle_max_cdeg"),
+            "the servo holds the rest already: {wrote:?}"
+        );
+        assert!(
+            block_on(check(&mut c, id, &d, &out)).expect("check"),
+            "clean"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1046,7 +1069,10 @@ mod tests {
                 .any(|l| l.contains("torque_enable 0, read back 0")),
             "{lines:?}"
         );
-        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        assert_eq!(
+            block_on(c.read(Id::new(1), TORQUE_ENABLE, 1)).expect("read"),
+            [0]
+        );
         let kept: osc_measure::board::Record =
             serde_json::from_slice(&std::fs::read(root.join(files::BOARD)).expect("read"))
                 .expect("the board record");
@@ -1101,7 +1127,10 @@ mod tests {
             "{e}"
         );
         assert!(!out.join("uid").exists(), "no run folder");
-        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        assert_eq!(
+            block_on(c.read(Id::new(1), TORQUE_ENABLE, 1)).expect("read"),
+            [0]
+        );
         let _ = std::fs::remove_dir_all(out);
     }
 
@@ -1177,7 +1206,10 @@ mod tests {
         assert!(text.contains("step probe aborted"), "{text}");
         assert!(text.contains("torque_enable 0, read back 0"), "{text}");
         assert!(text.contains("end position"), "{text}");
-        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        assert_eq!(
+            block_on(c.read(Id::new(1), TORQUE_ENABLE, 1)).expect("read"),
+            [0]
+        );
         // the probe's stored writes went back, 0 differences, but set the
         // unsaved bit: the command's end reboots to clear it
         let now = block_on(osc_measure::state::read(&mut c, Id::new(1), &d)).expect("state");
@@ -1258,7 +1290,10 @@ mod tests {
             text.contains("step stops not run: it needs an accepted probe"),
             "{text}"
         );
-        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        assert_eq!(
+            block_on(c.read(Id::new(1), TORQUE_ENABLE, 1)).expect("read"),
+            [0]
+        );
         let _ = std::fs::remove_dir_all(out);
 
         let none = steps::StepInputs::load(None, None).expect("inputs");
@@ -1310,7 +1345,10 @@ mod tests {
             text.contains("step stops not run: it needs an accepted probe"),
             "{text}"
         );
-        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        assert_eq!(
+            block_on(c.read(Id::new(1), TORQUE_ENABLE, 1)).expect("read"),
+            [0]
+        );
         let _ = std::fs::remove_dir_all(out);
 
         let none = steps::StepInputs::load(None, None).expect("inputs");
@@ -1370,7 +1408,10 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("step spins refused"), "{text}");
-        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        assert_eq!(
+            block_on(c.read(Id::new(1), TORQUE_ENABLE, 1)).expect("read"),
+            [0]
+        );
         let _ = std::fs::remove_dir_all(out);
 
         let none = steps::StepInputs::load(None, None).expect("inputs");
@@ -1425,7 +1466,10 @@ mod tests {
                 .expect("json");
         assert_eq!(run["steps"]["verify"]["state"], "refused", "{run}");
         assert!(!root.join("results/verify.json").exists());
-        assert_eq!(block_on(c.read(Id::new(1), 0x180, 1)).expect("read"), [0]);
+        assert_eq!(
+            block_on(c.read(Id::new(1), TORQUE_ENABLE, 1)).expect("read"),
+            [0]
+        );
 
         let none = steps::StepInputs::load(None, None).expect("inputs");
         let e = block_on(steps::step_verify(

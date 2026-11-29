@@ -2284,7 +2284,7 @@ mod tests {
         Descriptor::parse(
             &std::fs::read_to_string(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../descriptors/osc-servo/0.1.json"
+                "/../descriptors/osc-servo/0.2.json"
             ))
             .expect("descriptor"),
         )
@@ -2500,7 +2500,7 @@ mod tests {
         let (gd, dm, chunk0) = (
             addr(&d, "goal_duty"),
             addr(&d, "bus_deadman_ticks"),
-            addr(&d, "chunk0_addr"),
+            addr(&d, "tel_chunk0_addr"),
         );
         let short = (DRIVE_DEADMAN_S * 20_000.0) as u16;
         let long = (rest::DEADMAN_S * 20_000.0) as u16;

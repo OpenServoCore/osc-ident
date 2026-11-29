@@ -529,8 +529,8 @@ pub async fn admit<P: Pipe>(
 /// (protocol sec 5.7): a zero Ke, an unset current cap or speed ceiling.
 /// They name the reason; `refused_modes` is the verdict.
 const BELT: [&str; 4] = [
-    "recip_ke_q",
-    "ke_vpc_q",
+    "recip_ke_q610",
+    "ke_vpc_q412",
     "current_limit_counts",
     "speed_ceiling_cps",
 ];
@@ -625,7 +625,6 @@ async fn before<P: Pipe>(rig: &mut Rig<'_, P>) -> Result<Before, Refused> {
             speed_ceiling_cps: ceiling_u,
             velocity_limit_cps: if v == 0 { ceiling_u } else { v.min(ceiling_u) },
             accel_limit_q88: n("accel_limit_q88")? as u16,
-            _rsvd_align: 0,
         },
         soft: held,
         medium_hz: tick_hz / 10.0,
