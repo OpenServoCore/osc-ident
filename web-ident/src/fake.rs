@@ -89,7 +89,7 @@ fn resting() -> Vec<TelSample> {
                     vdiff_counts: 0,
                     vmotor_a_trough: at(773, 9),
                     vmotor_b_trough: at(772, 10),
-                    tick_flags: 0,
+                    tick_flags: Default::default(),
                     sample_tick: i,
                 },
                 vbus_counts: 2000,

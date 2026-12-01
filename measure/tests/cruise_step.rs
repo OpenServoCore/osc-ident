@@ -11,6 +11,7 @@
 
 mod common;
 
+use osc_servo_abi::table::telemetry::FaultFlags;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,7 +132,7 @@ fn sample(pot: u16, current_raw: u16, duty: i16, k: usize) -> TelSample {
             vdiff_counts: 0,
             vmotor_a_trough: 773,
             vmotor_b_trough: 773,
-            tick_flags: 0,
+            tick_flags: Default::default(),
             sample_tick: k as u32,
         },
         vbus_counts: 2000,
@@ -232,7 +233,7 @@ impl Pipe for Bus {
             payload @ ..,
         ] = bytes
         {
-            let i = Inst(*inst);
+            let i = Inst::from_byte(*inst);
             match i.opcode() {
                 Some(Opcode::Write) if payload.len() >= 2 => {
                     let a = u16::from_le_bytes([payload[0], payload[1]]);
@@ -657,15 +658,14 @@ fn the_step_refuses_before_any_write() {
     refused(&mut c, &log, "torque_enable is on");
     block_on(c.write(ID, t, &[0])).expect("torque off");
 
-    c.pipe_mut()
-        .inner
-        .sim_mut()
-        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0x01);
+    c.pipe_mut().inner.sim_mut().servo_table_mut(0, |t| {
+        t.telemetry.common.fault_flags = FaultFlags::OVER_CURRENT
+    });
     refused(&mut c, &log, "a fault is latched");
     c.pipe_mut()
         .inner
         .sim_mut()
-        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0);
+        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::empty());
 
     // the plant unset: the belt refuses
     let d = descriptor();
@@ -753,7 +753,7 @@ fn a_fault_in_a_leg_ends_torque_off_where_it_is() {
         Box::new(|n, p, _| {
             if n == 2 {
                 p.sim_mut()
-                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0x10);
+                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::SENSOR);
             }
         }),
     );
@@ -791,7 +791,7 @@ fn a_fault_in_a_leg_ends_torque_off_where_it_is() {
     c.pipe_mut()
         .inner
         .sim_mut()
-        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0);
+        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::empty());
     ended_torque_off(&mut c, &v, &log);
 }
 

@@ -87,8 +87,9 @@ use crate::install::Refused;
 use crate::nameplate::Nameplate;
 use crate::ntc::{ADC_COUNTS, Parts};
 use crate::state::{self, State as ServoState, field};
-use osc_servo_core::adc::{ADC_MASK, ADC_WIDE_MASK, ADC_WIDE_SLOTS};
-use osc_servo_core::pos_lut::{self, GRID, INTERVALS, PAGE_POINTS, POINTS};
+use osc_servo_abi::adc::{ADC_MASK, ADC_WIDE_MASK, ADC_WIDE_SLOTS};
+use osc_servo_abi::pos_lut::{GRID, INTERVALS, PAGE_POINTS, POINTS};
+use osc_servo_core::pos_lut;
 
 pub const STEP: &str = "table";
 pub const RESULT: &str = "results/table.json";

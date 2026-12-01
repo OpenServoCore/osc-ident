@@ -6,10 +6,12 @@ use osc_client::descriptor::{Access, Descriptor, Field};
 use osc_client::pos_lut::{self, INTERVALS, PosLut};
 use osc_client::store_state::{self, StoreState};
 use osc_client::{Client, Error, Id, pipe::Pipe};
-use osc_protocol::table::{IDENTITY_END, IDENTITY_START};
+use osc_servo_abi::table::{IDENTITY_BASE_ADDR, IDENTITY_REGION_SIZE};
 use serde_json::{Map, Value, json};
 
 use crate::pyjson::{self, hex};
+
+const IDENTITY_END: u16 = IDENTITY_BASE_ADDR + IDENTITY_REGION_SIZE;
 use crate::set::{self, COMMS, NEVER, SetError, SetFile, WIDE, points_sha1, text_of};
 
 /// The saved run: CONFIG and CALIB, the regions a SAVE keeps with the
@@ -51,7 +53,7 @@ pub struct State {
     /// CONFIG and CALIB from `base`.
     pub base: u16,
     pub raw: Vec<u8>,
-    /// The identity block (protocol sec 5.4), from `IDENTITY_START`: the
+    /// The identity block, from `IDENTITY_BASE_ADDR`: the
     /// record's identity fields, outside the saved run.
     pub identity: Vec<u8>,
     pub lut: PosLut,
@@ -65,7 +67,7 @@ pub struct State {
 
 pub async fn read<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Result<State, Error> {
     let (base, end) = saved_run(d)?;
-    let identity = c.read_span(id, IDENTITY_START, IDENTITY_END).await?;
+    let identity = c.read_span(id, IDENTITY_BASE_ADDR, IDENTITY_END).await?;
     let raw = c.read_span(id, base, end).await?;
     let lut = pos_lut::read(c, id, d).await?;
     let store = store_state::read(c, id, d).await?;
@@ -96,7 +98,7 @@ pub fn saved_run(d: &Descriptor) -> Result<(u16, u16), Error> {
 impl State {
     pub fn bytes(&self, f: &Field) -> Option<&[u8]> {
         let (from, at) = if f.addr < IDENTITY_END {
-            (&self.identity, f.addr.checked_sub(IDENTITY_START)?)
+            (&self.identity, f.addr.checked_sub(IDENTITY_BASE_ADDR)?)
         } else {
             (&self.raw, f.addr.checked_sub(self.base)?)
         };

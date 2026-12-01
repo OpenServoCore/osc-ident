@@ -2207,7 +2207,7 @@ mod tests {
     use osc_client::pipe::{Pipe, PipeError};
     use osc_client::{BaudRate, Client, Id, Inst, Opcode};
 
-    use osc_servo_core::kernel::phases::loops::faults::BIT_DEADMAN;
+    use osc_servo_abi::table::telemetry::FaultFlags;
 
     use super::*;
     use crate::sink::MemSink;
@@ -2251,7 +2251,7 @@ mod tests {
                 payload @ ..,
             ] = bytes
             {
-                let i = Inst(*inst);
+                let i = Inst::from_byte(*inst);
                 match i.opcode() {
                     Some(Opcode::Write) if payload.len() >= 2 && !i.is_status() => {
                         let addr = u16::from_le_bytes([payload[0], payload[1]]);
@@ -2281,14 +2281,8 @@ mod tests {
     }
 
     fn descriptor() -> Descriptor {
-        Descriptor::parse(
-            &std::fs::read_to_string(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../descriptors/osc-servo/0.2.json"
-            ))
-            .expect("descriptor"),
-        )
-        .expect("parses")
+        Descriptor::parse(osc_servo_abi::descriptors::ALL.last().expect("descriptor"))
+            .expect("parses")
     }
 
     fn addr(d: &Descriptor, name: &str) -> u16 {
@@ -2312,7 +2306,7 @@ mod tests {
                     vdiff_counts: 0,
                     vmotor_a_trough: 773,
                     vmotor_b_trough: 772,
-                    tick_flags: 0,
+                    tick_flags: Default::default(),
                     sample_tick: i,
                 },
                 vbus_counts: 2000,
@@ -2560,8 +2554,9 @@ mod tests {
             Box::new(move |a, b, hold, pipe| {
                 go(a, b, hold, pipe);
                 if a == duty && hold && b != [0, 0] {
-                    pipe.sim_mut()
-                        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = BIT_DEADMAN);
+                    pipe.sim_mut().servo_table_mut(0, |t| {
+                        t.telemetry.common.fault_flags = FaultFlags::DEADMAN
+                    });
                 }
             })
         };

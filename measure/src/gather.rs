@@ -9,7 +9,7 @@
 //! Pure: the results come in as bytes, the files go out as JSON.
 
 use osc_client::pos_lut::{PAGE_POINTS, PAGES};
-use osc_servo_core::adc::ADC_WIDE_SLOTS;
+use osc_servo_abi::adc::ADC_WIDE_SLOTS;
 use serde_json::{Map, Value, json};
 
 use crate::install::Refused;

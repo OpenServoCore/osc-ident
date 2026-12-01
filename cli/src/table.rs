@@ -13,12 +13,13 @@ use osc_client::pos_lut::{self, INTERVALS, PosLut};
 use osc_client::store_state::StoreState;
 use osc_client::{Client, Id};
 use osc_measure::state;
-use osc_servo_core::pos_lut::{GRID, POINTS, Reject, interp_q4, validate};
+use osc_servo_abi::pos_lut::{GAIN_Q4_MAX, GRID, POINTS};
+use osc_servo_core::pos_lut::{Reject, interp_q4, validate};
 use serde::Serialize;
 
 /// The firmware's shape bound: an interval's gain under this many times
 /// nominal (`pos_lut::validate`).
-const GAIN_MAX: i32 = 16;
+const GAIN_MAX: i32 = (GAIN_Q4_MAX as i32 + 1) / GRID as i32;
 /// Local gain is read over this many raw counts, as nb09 did.
 const WINDOW: u16 = 25;
 
@@ -301,7 +302,7 @@ fn explain(k: &[i16; POINTS], stops: (u16, u16)) -> Option<String> {
                 .windows(2)
                 .position(|w| {
                     let d = GRID as i32 + w[1] as i32 - w[0] as i32;
-                    !(1..GAIN_MAX * GRID as i32).contains(&d)
+                    !(1..=GAIN_Q4_MAX as i32).contains(&d)
                 })
                 .unwrap_or(0);
             let d = GRID as i32 + k[at + 1] as i32 - k[at] as i32;

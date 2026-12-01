@@ -4,7 +4,7 @@
 //! integral one; w is the bandwidth the policy states or sets by its rule.
 //! And the duty cap.
 
-use osc_servo_core::regions::config::DEFAULT_DUTY_MAX_Q15;
+use osc_servo_abi::table::config::DEFAULT_DUTY_MAX_Q15;
 
 use super::units::{r_vcounts, share, shunt_counts_per_a, tap_counts_per_v};
 use super::{Ctx, Fail, Format, Kind, Rule, board, get, q, table};

@@ -4,7 +4,7 @@
 //! And the position reading's two current terms ahead of it, tuning for
 //! the load at hand, off unless the user sets them.
 
-use osc_servo_core::regions::config::POT_COUNTS_PER_A_MAX;
+use osc_servo_abi::table::config::POT_COUNTS_PER_A_MAX;
 
 use super::units::{b_gain, ke_v_s_per_rad, medium_hz};
 use super::{Ctx, Fail, Format, Kind, Rule, get, q, table};

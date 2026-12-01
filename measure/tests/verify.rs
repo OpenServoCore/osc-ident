@@ -7,6 +7,7 @@
 
 mod common;
 
+use osc_servo_abi::table::telemetry::FaultFlags;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,11 +30,11 @@ use osc_measure::sink::MemSink;
 use osc_measure::state;
 use osc_measure::steps::Rig;
 use osc_measure::steps::verify::{self, Side, Verified, VerifyInputs, WideCode, WideSeg};
-use osc_servo_core::regions::control::addr::lifecycle::{
+use osc_servo_abi::table::control::addr::lifecycle::{
     BUS_DEADMAN_TICKS as DEADMAN, GOAL_POSITION, MODE, TORQUE_ENABLE as TORQUE,
 };
-use osc_servo_core::regions::control::addr::pos_lut::POS_LUT_PAGE as LUT_PAGE;
-use osc_servo_core::regions::control::addr::tel::TEL_CHUNK0_ADDR as CHUNK0;
+use osc_servo_abi::table::control::addr::pos_lut::POS_LUT_PAGE as LUT_PAGE;
+use osc_servo_abi::table::control::addr::tel::TEL_CHUNK0_ADDR as CHUNK0;
 use serde_json::Value;
 
 fn json(rel: &str) -> Value {
@@ -262,7 +263,7 @@ impl Pipe for Bus {
             payload @ ..,
         ] = bytes
         {
-            let i = Inst(*inst);
+            let i = Inst::from_byte(*inst);
             match i.opcode() {
                 Some(Opcode::Write) if payload.len() >= 2 => {
                     let addr = u16::from_le_bytes([payload[0], payload[1]]);
@@ -310,7 +311,7 @@ fn resting(pot: u16) -> Vec<TelSample> {
                 vdiff_counts: 0,
                 vmotor_a_trough: 773,
                 vmotor_b_trough: 772,
-                tick_flags: 0,
+                tick_flags: Default::default(),
                 sample_tick: i,
             },
             vbus_counts: 2000,
@@ -523,15 +524,14 @@ fn the_step_refuses_before_any_write() {
     refused(&mut c, &log, "torque_enable is on");
     block_on(c.write(ID, TORQUE, &[0])).expect("torque off");
 
-    c.pipe_mut()
-        .inner
-        .sim_mut()
-        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0x01);
+    c.pipe_mut().inner.sim_mut().servo_table_mut(0, |t| {
+        t.telemetry.common.fault_flags = FaultFlags::OVER_CURRENT
+    });
     refused(&mut c, &log, "a fault is latched");
     c.pipe_mut()
         .inner
         .sim_mut()
-        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0);
+        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::empty());
 
     let d = descriptor();
     for name in ["recip_ke_q610", "speed_ceiling_cps"] {
@@ -585,7 +585,7 @@ fn a_fault_at_the_first_enable_is_refused_and_ends_torque_off() {
         Box::new(|n, p| {
             if n == 1 {
                 p.sim_mut()
-                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0x10);
+                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::SENSOR);
             }
             false
         }),
@@ -599,7 +599,7 @@ fn a_fault_at_the_first_enable_is_refused_and_ends_torque_off() {
     c.pipe_mut()
         .inner
         .sim_mut()
-        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0);
+        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::empty());
     assert_eq!(torque(&mut c), 0);
 }
 
@@ -652,7 +652,7 @@ fn a_fault_in_the_self_test_fails_no_fault_and_ends_torque_off() {
         Box::new(|n, p| {
             if n == 7 {
                 p.sim_mut()
-                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0x10);
+                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::SENSOR);
             }
             false
         }),
@@ -680,7 +680,7 @@ fn a_fault_in_the_self_test_fails_no_fault_and_ends_torque_off() {
     c.pipe_mut()
         .inner
         .sim_mut()
-        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0);
+        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::empty());
     assert_eq!(torque(&mut c), 0);
 }
 
@@ -705,7 +705,7 @@ fn a_checks_still_holds_give_the_still_speed() {
             p.sim_mut().servo_table_mut(0, |t| {
                 t.telemetry.estimates.omega_hat_q16 = cps << 16;
                 if n == 9 {
-                    t.telemetry.common.fault_flags = 0x10;
+                    t.telemetry.common.fault_flags = FaultFlags::SENSOR;
                 }
             });
             false
@@ -741,7 +741,7 @@ fn a_checks_still_holds_give_the_still_speed() {
     c.pipe_mut()
         .inner
         .sim_mut()
-        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0);
+        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::empty());
 }
 
 // --- the wide-code holds ---
@@ -887,7 +887,7 @@ fn the_check_plans_the_wide_holds_of_the_servos_slots() {
         Box::new(|n, p| {
             if n == 2 {
                 p.sim_mut()
-                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0x10);
+                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::SENSOR);
             }
             false
         }),
@@ -952,5 +952,5 @@ fn the_check_plans_the_wide_holds_of_the_servos_slots() {
     c.pipe_mut()
         .inner
         .sim_mut()
-        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0);
+        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::empty());
 }

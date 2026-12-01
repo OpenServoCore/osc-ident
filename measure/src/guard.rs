@@ -80,7 +80,7 @@ impl fmt::Display for Exit {
 /// The kept fields as the writes that put them back: each run of fields
 /// kept one after the other at adjacent addresses goes back in one write,
 /// so a pair the servo checks side against side, the soft limits, goes
-/// back whole (protocol sec 5.8: 0 / 0 is reached in one write only).
+/// back whole (0 / 0 is reached in one write only).
 fn runs(fields: &[(String, u16, Vec<u8>)]) -> Vec<&[(String, u16, Vec<u8>)]> {
     let mut out = Vec::new();
     let mut start = 0;

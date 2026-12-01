@@ -7,18 +7,17 @@
 //! Each conversion keeps the notebook rules' order of operations, so a
 //! value at a rounding edge rounds the same way.
 
-use osc_servo_core::estimator::thermal::ALPHA_Q26;
+use osc_servo_abi::units::COPPER_ALPHA_Q26;
 
 use super::{Ctx, Fail, board, get, q};
 
-/// FAST ticks a MEDIUM period: the kernel's `DECIM_MED`, private to its
-/// scheduler (core kernel/scheduler/table.rs).
-pub const FAST_TICKS_PER_MEDIUM: f64 = 10.0;
+/// FAST ticks a MEDIUM period.
+pub const FAST_TICKS_PER_MEDIUM: f64 = osc_servo_abi::MEDIUM_PERIOD_TICKS as f64;
 
-/// Copper's resistance slope, per C: the kernel's `ALPHA_Q26` (per centi-C,
+/// Copper's resistance slope, per C: `COPPER_ALPHA_Q26` (per centi-C,
 /// Q26), the slope `r_q12` is defined on, so the host's conversion to 25 C
 /// is the exact inverse of the kernel's reading.
-pub const ALPHA_CU: f64 = ALPHA_Q26 as f64 * 100.0 / (1u64 << 26) as f64;
+pub const ALPHA_CU: f64 = COPPER_ALPHA_Q26 as f64 * 100.0 / (1u64 << 26) as f64;
 
 pub fn medium_hz(c: &mut Ctx) -> f64 {
     board!(c, tick_hz) / FAST_TICKS_PER_MEDIUM

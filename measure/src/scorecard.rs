@@ -9,10 +9,11 @@
 //! capture's own zero ([`current_zero`]) where the drive window was read.
 //! Degrees are counts over the run's counts per degree.
 
-use osc_servo_core::adc::{ADC_MASK, ADC_WIDE_SLOTS, wide_q4};
+use osc_servo_abi::adc::{ADC_MASK, ADC_WIDE_SLOTS};
+use osc_servo_abi::pos_lut::{GRID, INTERVALS};
+use osc_servo_abi::table::config::{ConfigLoopPosition, ConfigPosSoft};
+use osc_servo_core::adc::wide_q4;
 use osc_servo_core::kernel::phases::loops::trajectory::TrajGen;
-use osc_servo_core::pos_lut::{GRID, INTERVALS};
-use osc_servo_core::regions::config::{ConfigLoopPosition, ConfigPosSoft};
 
 use crate::fit::median;
 use crate::steps::{Check, Verdict};

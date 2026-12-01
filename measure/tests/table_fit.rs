@@ -16,7 +16,8 @@ use osc_measure::fit::postable::{
     residual_counts,
 };
 use osc_measure::fit::widecodes::{self, Finding, HALF_THIN_ROWS, State, THIN_ROWS, find_in};
-use osc_servo_core::pos_lut::{self, INTERVALS};
+use osc_servo_abi::pos_lut::INTERVALS;
+use osc_servo_core::pos_lut;
 use serde_json::Value;
 
 const FS: f64 = 20_000.0;

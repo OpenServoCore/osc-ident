@@ -17,7 +17,7 @@
 //! at 25 % and 40 % of the rail, the sign that presses into the stop
 //! only, four a level. The stall permit is held around them only where the
 //! seat lies at or past a soft limit, since the firmware arms a burst
-//! there only under a granted permit (protocol sec 5.8). They are read by
+//! there only under a granted permit. They are read by
 //! [`crate::fit::seated`]: the first of each group out, the period-pair
 //! fit with no intercept per burst, medians over both stops and both
 //! levels. The volts are read over the board's terminal offset (stage 1
@@ -36,7 +36,7 @@ use std::time::Duration;
 use osc_client::descriptor::Descriptor;
 use osc_client::pipe::Pipe;
 use osc_client::{Client, Id};
-use osc_servo_core::kernel::phases::loops::faults::BIT_DEADMAN;
+use osc_servo_abi::table::telemetry::FaultFlags;
 use serde_json::{Map, Value, json};
 
 use super::polarity::{self, HANDS, STALLED, Stop};
@@ -76,7 +76,7 @@ pub const POLLS: &str = "captures/stops/polls.csv";
 /// host that stops polling holds the duty no longer.
 pub const POLL_DEADMAN_S: f64 = 0.100;
 /// The longest the host goes between rewrites of a held permit, s: well
-/// inside its one-second lease (protocol sec 5.8).
+/// inside its one-second lease.
 pub const PERMIT_REFRESH_S: f64 = 0.25;
 /// The seated bursts' levels, shares of the rail.
 pub const LEVELS: [f64; 2] = [0.25, 0.40];
@@ -91,7 +91,7 @@ pub const RAIL_NEAR_COUNTS: f64 = 8.0;
 /// lands each scan, so a read that straddles a landing across a byte
 /// boundary can be about 256 counts off.
 pub const TORN_COUNTS: u16 = 64;
-const ADC_TOP: f64 = 4095.0;
+const ADC_TOP: f64 = osc_servo_abi::adc::ADC_MASK as f64;
 const Q15: f64 = 32768.0;
 const PRICE_WORDS: &str = "the probe's pricing R (planning grade)";
 
@@ -172,7 +172,7 @@ impl Stopped {
 }
 
 /// The stall permit is needed to arm a burst at `pos`: it does not lie
-/// inside the soft limits by more than `band` (protocol sec 5.8: the arm
+/// inside the soft limits by more than `band` (the arm
 /// wants the raw pos strictly inside them, or a granted permit).
 pub fn needs_permit(pos: f64, soft: (f64, f64), band: f64) -> bool {
     !(pos > soft.0 + band && pos < soft.1 - band)
@@ -678,7 +678,7 @@ async fn polled<P: Pipe>(rig: &mut Rig<'_, P>) -> Result<Polled, Halt> {
 
 /// A dead-man latched refuses with [`STALLED`], any other fault aborts.
 async fn faulted<P: Pipe>(rig: &mut Rig<'_, P>, faults: u8) -> Result<(), Halt> {
-    if faults & BIT_DEADMAN != 0 {
+    if faults & FaultFlags::DEADMAN.bits() != 0 {
         return Err(Halt::Refused(STALLED.into()));
     }
     if faults != 0 {
@@ -1844,14 +1844,14 @@ mod tests {
                 payload @ ..,
             ] = bytes
                 && payload.len() >= 2
-                && Inst(*inst).opcode() == Some(Opcode::Write)
+                && Inst::from_byte(*inst).opcode() == Some(Opcode::Write)
             {
                 let addr = u16::from_le_bytes([payload[0], payload[1]]);
                 self.log.borrow_mut().push((addr, payload[2..].to_vec()));
                 (self.on_write)(addr, &payload[2..], &mut self.inner);
             }
             if let [_, _, OSC_EXCHANGE, _, _, _, _, inst, _, _, _, _, a0, a1, ..] = bytes
-                && Inst(*inst).opcode() == Some(Opcode::Read)
+                && Inst::from_byte(*inst).opcode() == Some(Opcode::Read)
             {
                 (self.on_read)(u16::from_le_bytes([*a0, *a1]), &mut self.inner);
             }
@@ -1868,14 +1868,8 @@ mod tests {
     }
 
     fn descriptor() -> Descriptor {
-        Descriptor::parse(
-            &std::fs::read_to_string(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../descriptors/osc-servo/0.2.json"
-            ))
-            .expect("descriptor"),
-        )
-        .expect("parses")
+        Descriptor::parse(osc_servo_abi::descriptors::ALL.last().expect("descriptor"))
+            .expect("parses")
     }
 
     fn addr(d: &Descriptor, name: &str) -> u16 {
@@ -1905,7 +1899,7 @@ mod tests {
                     vdiff_counts: 0,
                     vmotor_a_trough: 773,
                     vmotor_b_trough: 772,
-                    tick_flags: 0,
+                    tick_flags: Default::default(),
                     sample_tick: i,
                 },
                 vbus_counts: 2000,
@@ -2067,8 +2061,9 @@ mod tests {
             let duty = addr(d, "goal_duty");
             Box::new(move |a, b, pipe| {
                 if a == duty && b != [0, 0] {
-                    pipe.sim_mut()
-                        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = BIT_DEADMAN);
+                    pipe.sim_mut().servo_table_mut(0, |t| {
+                        t.telemetry.common.fault_flags = FaultFlags::DEADMAN
+                    });
                 }
             })
         };
@@ -2080,7 +2075,12 @@ mod tests {
         assert_eq!(rows[0][8], "", "the start reads no faults");
         assert_eq!(&rows[1][1..3], ["1", "approach"]);
         assert!(rows[1][3].starts_with('-'), "{:?}", rows[1]);
-        assert_eq!(rows[1][8], format!("{BIT_DEADMAN:#04x}"), "{:?}", rows[1]);
+        assert_eq!(
+            rows[1][8],
+            format!("{:#04x}", FaultFlags::DEADMAN.bits()),
+            "{:?}",
+            rows[1]
+        );
         assert!(
             rows[1][9].starts_with(&format!("\"{STALLED}")),
             "{:?}",
@@ -2389,8 +2389,9 @@ mod tests {
             let duty = addr(d, "goal_duty");
             Box::new(move |a, b, pipe| {
                 if a == duty && b != [0, 0] {
-                    pipe.sim_mut()
-                        .servo_table_mut(0, |t| t.telemetry.common.fault_flags = BIT_DEADMAN);
+                    pipe.sim_mut().servo_table_mut(0, |t| {
+                        t.telemetry.common.fault_flags = FaultFlags::DEADMAN
+                    });
                 }
             })
         };

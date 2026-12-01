@@ -89,6 +89,7 @@ mod tests {
     use osc_measure::scorecard::{self as sc, Lin};
     use osc_measure::state;
     use osc_measure::steps::{Check, Ended, Unit, Verdict};
+    use osc_servo_abi::table::telemetry::{FaultCode, FaultFlags};
 
     use super::*;
 
@@ -96,8 +97,8 @@ mod tests {
     const OSC_EXCHANGE: u8 = 0x20;
     /// CONFIG and CALIB, adjacent: what a set installs.
     const SAVED: std::ops::Range<u16> =
-        osc_servo_core::regions::CONFIG_BASE_ADDR..osc_servo_core::regions::PROFILE_BASE_ADDR;
-    const CHUNK0: u16 = osc_servo_core::regions::control::addr::tel::TEL_CHUNK0_ADDR;
+        osc_servo_abi::table::CONFIG_BASE_ADDR..osc_servo_abi::table::PROFILE_BASE_ADDR;
+    const CHUNK0: u16 = osc_servo_abi::table::control::addr::tel::TEL_CHUNK0_ADDR;
     /// A raw pot near the middle of the set of record's soft range.
     const MID_POT: u16 = 1964;
 
@@ -136,7 +137,7 @@ mod tests {
                 payload @ ..,
             ] = bytes
             {
-                match Inst(*inst).opcode() {
+                match Inst::from_byte(*inst).opcode() {
                     Some(Opcode::Write) if payload.len() >= 2 => {
                         let addr = u16::from_le_bytes([payload[0], payload[1]]);
                         self.log
@@ -152,7 +153,7 @@ mod tests {
                 }
             }
             let reboot = matches!(bytes, [_, _, OSC_EXCHANGE, _, _, _, _, inst, _, _, _, _, op, ..]
-                if Inst(*inst).opcode() == Some(Opcode::Mgmt) && *op == MgmtOp::Reboot as u8);
+                if Inst::from_byte(*inst).opcode() == Some(Opcode::Mgmt) && *op == MgmtOp::Reboot as u8);
             let sent = self.inner.send(bytes).await;
             if reboot {
                 (self.rebooted)(&mut self.inner);
@@ -212,7 +213,7 @@ mod tests {
                     vdiff_counts: 0,
                     vmotor_a_trough: 773,
                     vmotor_b_trough: 772,
-                    tick_flags: 0,
+                    tick_flags: Default::default(),
                     sample_tick: i,
                 },
                 vbus_counts: 2000,
@@ -725,7 +726,7 @@ mod tests {
         let (mut c, log) = servo(Box::new(|n, p| {
             if n == 1 {
                 p.sim_mut()
-                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0x10);
+                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::SENSOR);
             }
         }));
         let dir = scratch("tune-fault");
@@ -774,8 +775,8 @@ mod tests {
             *seen.borrow_mut() = n;
             if n == 1 {
                 p.sim_mut().servo_table_mut(0, |t| {
-                    t.telemetry.common.fault_flags = 0x40;
-                    t.telemetry.state.fault_code = osc_client::store_state::fault::CONFIG;
+                    t.telemetry.common.fault_flags = FaultFlags::CONFIG;
+                    t.telemetry.state.fault_code = FaultCode::Config;
                 });
             }
         });
@@ -841,10 +842,9 @@ mod tests {
         assert!(!out.exists());
         block_on(c.write(ID, torque, &[0])).expect("torque off");
 
-        c.pipe_mut()
-            .inner
-            .sim_mut()
-            .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0x01);
+        c.pipe_mut().inner.sim_mut().servo_table_mut(0, |t| {
+            t.telemetry.common.fault_flags = FaultFlags::OVER_CURRENT
+        });
         log.borrow_mut().clear();
         let out = dir.join("fault");
         let e = run(&mut c, &testdata("mg90-d"), &out, 4).expect_err("refused");
@@ -854,7 +854,7 @@ mod tests {
         c.pipe_mut()
             .inner
             .sim_mut()
-            .servo_table_mut(0, |t| t.telemetry.common.fault_flags = 0);
+            .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::empty());
 
         // the bench servo's run gathered on a table step that read the
         // record's own table, its stops and scale: its nominal sense scales

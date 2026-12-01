@@ -1,5 +1,5 @@
 //! What a board is, as far as the steps and the rules need it: the facts
-//! of the PCB the servo publishes in CALIB (protocol sec 5.5, "Board
+//! of the PCB the servo publishes in CALIB ("Board
 //! facts"), read off the servo a run measures. Step 0 keeps the words it
 //! read in the run's `inputs/board.json`, and every stage after it decodes
 //! that file the same way.

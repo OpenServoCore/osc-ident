@@ -17,7 +17,8 @@
 //! Carry k is code `(k << 8) | 255`, its slot 8 x the codes it skips (half
 //! the skipped span, Q4), as the firmware's map holds it.
 
-use osc_servo_core::adc::{ADC_MASK, ADC_WIDE_MASK, ADC_WIDE_SHIFT, ADC_WIDE_SLOTS, wide_q4};
+use osc_servo_abi::adc::{ADC_MASK, ADC_WIDE_MASK, ADC_WIDE_SHIFT, ADC_WIDE_SLOTS};
+use osc_servo_core::adc::wide_q4;
 
 use super::median;
 

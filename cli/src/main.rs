@@ -43,8 +43,9 @@ use serde_json::json;
 use crate::files::Fs;
 use crate::steps::Load;
 
-/// The table layouts this tool knows, compiled from the checked-in export.
-const DESCRIPTORS: &[&str] = &[include_str!("../../../descriptors/osc-servo/0.2.json")];
+/// The table layouts this tool knows: the newest one osc-servo-abi ships.
+const DESCRIPTORS: &[&str] =
+    &[osc_servo_abi::descriptors::ALL[osc_servo_abi::descriptors::ALL.len() - 1]];
 
 #[derive(Parser, Debug)]
 #[command(
@@ -401,15 +402,10 @@ fn descriptor_builtin() -> Result<Descriptor> {
 
 fn parse_rate(s: &str) -> Result<BaudRate> {
     let bps: u32 = s.parse().context("baud is an integer rate or `auto`")?;
-    [
-        BaudRate::B500000,
-        BaudRate::B1000000,
-        BaudRate::B2000000,
-        BaudRate::B3000000,
-    ]
-    .into_iter()
-    .find(|r| r.as_hz() == bps)
-    .ok_or_else(|| anyhow::anyhow!("unsupported baud {bps}"))
+    BaudRate::ALL
+        .into_iter()
+        .find(|r| r.as_hz() == bps)
+        .ok_or_else(|| anyhow::anyhow!("unsupported baud {bps}"))
 }
 
 async fn connect(baud: &str, id: Id) -> Result<(Client<NusbPipe>, Descriptor)> {
@@ -752,7 +748,7 @@ mod tests {
     use clap::CommandFactory;
     use osc_client::fake::FakePipe;
     use osc_measure::set::{SetFile, TableFile};
-    use osc_servo_core::regions::control::addr::lifecycle::TORQUE_ENABLE;
+    use osc_servo_abi::table::control::addr::lifecycle::TORQUE_ENABLE;
 
     fn testdata(rel: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1166,7 +1162,7 @@ mod tests {
                         vdiff_counts: 0,
                         vmotor_a_trough: at(773, 9),
                         vmotor_b_trough: at(772, 10),
-                        tick_flags: 0,
+                        tick_flags: Default::default(),
                         sample_tick: i,
                     },
                     vbus_counts: 2000,

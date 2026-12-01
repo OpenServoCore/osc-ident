@@ -59,7 +59,7 @@ impl Pipe for Spy {
             payload @ ..,
         ] = bytes
         {
-            let inst = Inst(*inst);
+            let inst = Inst::from_byte(*inst);
             let sent = match inst.opcode() {
                 Some(Opcode::Write) if payload.len() >= 2 => Some(Sent::Write {
                     addr: u16::from_le_bytes([payload[0], payload[1]]),
@@ -87,14 +87,7 @@ impl Pipe for Spy {
 }
 
 pub fn descriptor() -> Descriptor {
-    Descriptor::parse(
-        &std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../descriptors/osc-servo/0.2.json"
-        ))
-        .expect("descriptor"),
-    )
-    .expect("parses")
+    Descriptor::parse(osc_servo_abi::descriptors::ALL.last().expect("descriptor")).expect("parses")
 }
 
 pub fn addr(d: &Descriptor, name: &str) -> u16 {
@@ -125,7 +118,7 @@ fn rest_row(pos: u16, i: u32) -> TelSample {
             vdiff_counts: 0,
             vmotor_a_trough: 773,
             vmotor_b_trough: 772,
-            tick_flags: 0,
+            tick_flags: Default::default(),
             sample_tick: i,
         },
         vbus_counts: 2000,
@@ -158,7 +151,7 @@ pub fn quiet() -> OnSent {
 /// After a step's way out the servo holds every field of the saved state
 /// [`servo`] seeds: its fingerprint, 0 differences. A step that wrote a
 /// stored field leaves the unsaved bit set though each went back, since only
-/// a SAVE or a reboot clears it (protocol sec 9.4); `unsaved` says which,
+/// a SAVE or a reboot clears it; `unsaved` says which,
 /// and then the command's end reboots it to clear the bit ([`cleared`]).
 pub fn fields_back<P: Pipe>(c: &mut Client<P>, d: &Descriptor, unsaved: bool, exit: &str) {
     let (mut fresh, _) = servo(0, quiet());

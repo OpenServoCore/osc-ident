@@ -1486,14 +1486,8 @@ mod tests {
         let mut pipe = FakePipe::new(BaudRate::B3000000, &[1]);
         pipe.seed_calibrated(0);
         let mut c = block_on(Client::connect(pipe)).expect("connect");
-        let d = Descriptor::parse(
-            &std::fs::read_to_string(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../descriptors/osc-servo/0.2.json"
-            ))
-            .expect("descriptor"),
-        )
-        .expect("parses");
+        let d = Descriptor::parse(osc_servo_abi::descriptors::ALL.last().expect("descriptor"))
+            .expect("parses");
         let id = Id::new(1);
         let addr = field(&d, "drive_polarity").expect("field").addr;
         let stored = block_on(c.read(id, addr, 1)).expect("read")[0] != 0;

@@ -36,7 +36,7 @@ pub const SCREEN_RUN: usize = 4;
 const DECIM_MED: usize = FAST_TICKS_PER_MEDIUM as usize;
 /// The raw csQ16 of `omega_hat_q16` over count/s.
 const Q16: f64 = 65536.0;
-const FAST_HZ: u64 = 20_000;
+const FAST_HZ: u64 = osc_servo_abi::TICK_HZ as u64;
 /// The opening of a still hold the still speed skips, ms, and in FAST
 /// ticks.
 pub const STILL_SKIP_MS: u64 = 10;

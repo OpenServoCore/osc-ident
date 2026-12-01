@@ -1,4 +1,4 @@
-//! TEL bursts (protocol sec 5.6): the line's admission, one burst armed
+//! TEL bursts (protocol sec 4.4): the line's admission, one burst armed
 //! and read to its LAST frame over the client, and its frames assembled
 //! into ticked rows. A burst that lost a row is said so: it is no
 //! evidence.
@@ -8,10 +8,15 @@ use std::time::Duration;
 use osc_client::descriptor::Descriptor;
 use osc_client::{BaudRate, Client, Error, Id, Inst, Opcode, Outcome, ResultCode, pipe::Pipe};
 use osc_protocol::build;
-use osc_protocol::table::{
-    BAUD_RATE_IDX, CAP_EXPERIMENT, CAP_TEL_ROWS, CAPABILITY_FLAGS, TEL_ROW_BYTES_MAX,
-};
 use osc_protocol::tel::{self, Chunks};
+use osc_servo_abi::table::{
+    addr::{
+        config::common::BAUD_RATE_IDX,
+        identity::common::{CAPABILITY_FLAGS, TEL_ROW_BYTES_MAX},
+    },
+    identity::CapabilityFlags,
+};
+use osc_servo_abi::tel::{BAUD, RowCheck};
 
 use super::rows::{Layout, TelFrame, chunks_text, decode_row};
 use crate::install::Refused;
@@ -55,7 +60,7 @@ impl StreamAssembler {
     /// skipped and counted), `alert` its fault bit.
     pub fn push(&mut self, stream: bool, alert: bool, payload: &[u8], out: &mut Vec<TelFrame>) {
         let Some(f) = stream
-            .then(|| tel::StreamFrame::parse(self.chunks.row_bytes(), payload))
+            .then(|| tel::StreamFrame::parse(payload, self.chunks.row_bytes()))
             .flatten()
         else {
             self.skipped += 1;
@@ -120,7 +125,7 @@ impl Image {
     }
 }
 
-/// The servo's line as the identity block says it (protocol sec 5.4).
+/// The servo's line as the identity block says it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Line {
     pub caps: u32,
@@ -130,7 +135,7 @@ pub struct Line {
 
 impl Line {
     pub fn image(&self) -> Image {
-        if self.caps & CAP_EXPERIMENT != 0 {
+        if self.caps & CapabilityFlags::EXPERIMENT.bits() != 0 {
             Image::Experiment
         } else {
             Image::Production
@@ -148,14 +153,14 @@ impl Line {
 
     /// The line streams `layout`, or why not, before anything is written.
     pub fn admit(&self, layout: Layout) -> Result<(), Refused> {
-        if self.baud != tel::BAUD {
+        if self.baud != BAUD {
             return Err(Refused(format!(
                 "identification captures on TEL bursts, which a servo streams at {} Mbaud only, and the bus runs at {} kbaud: move the bus to 3M (`osc-bus baud 3000000`), on a short cable with good contacts; that move is volatile, and a run reboots the servo, after which this tool moves it back to 3M",
-                tel::BAUD.as_hz() / 1_000_000,
+                BAUD.as_hz() / 1_000_000,
                 self.baud.as_hz() / 1000
             )));
         }
-        if self.caps & CAP_TEL_ROWS == 0 {
+        if self.caps & CapabilityFlags::TEL_ROWS.bits() == 0 {
             return Err(Refused(
                 "the servo publishes no TEL row limits: its firmware predates packed TEL rows"
                     .into(),
@@ -309,7 +314,7 @@ impl StreamCfg {
 }
 
 /// One burst of `rows` rows of `layout`, armed by the acked WRITE of the
-/// chunks and the count (one 10 B write, protocol sec 5.6), read to its
+/// chunks and the count (one 10 B write, protocol sec 4.4), read to its
 /// LAST frame with the host silent. The servo's `tel_drop_count` before
 /// and after counts the rows it dropped.
 pub async fn stream<P: Pipe>(
@@ -323,7 +328,7 @@ pub async fn stream<P: Pipe>(
     let drops_before = read_u16(c, id, d, "tel_drop_count").await?;
     let (chunk0, arm) = arm(d, layout, rows)?;
     let mut p = [0u8; 4 + 4 * tel::CHUNKS_MAX + 2];
-    let n = build::write(&mut p, chunk0, &arm).ok_or(Error::Servo(ResultCode::Limit))?;
+    let n = build::write(&mut p, chunk0, &arm).map_err(|_| Error::Servo(ResultCode::Limit))?;
     let inst = Inst::instruction(Opcode::Write, 0);
     let mut b = carry(c, id, inst, &p[..n], true, cfg, layout, rows).await?;
     let drops_after = read_u16(c, id, d, "tel_drop_count").await?;
@@ -334,8 +339,8 @@ pub async fn stream<P: Pipe>(
 /// One burst of `rows` rows of `layout` whose arm is staged under HOLD
 /// after `held`, each an address and its bytes, so one broadcast COMMIT
 /// applies them all on one tick: the capture starts at the commit and a
-/// goal among them lands inside it, at the first medium tick after
-/// (protocol sec 5.6). Read to its LAST frame with the host silent.
+/// goal among them lands inside it, at the first medium tick after.
+/// Read to its LAST frame with the host silent.
 /// `dropped` is left 0: the caller reads `tel_drop_count` around its
 /// drive, since a read here would hold the drive's duty a round trip
 /// longer.
@@ -359,7 +364,7 @@ pub async fn stream_committed<P: Pipe>(
 
 /// [`stream`] with `held`, a write at its address, staged under HOLD with
 /// the arm and applied by one broadcast COMMIT that carries the burst: a
-/// goal and its capture start in the same instant (protocol sec 5.6).
+/// goal and its capture start in the same instant (protocol sec 4.4).
 pub async fn stream_with<P: Pipe>(
     c: &mut Client<P>,
     id: Id,
@@ -460,12 +465,12 @@ mod tests {
     use super::*;
     use crate::capture::rows::telemetry as t;
     use crate::capture::rows::{RowFields, csv_header, csv_rows};
-    use osc_protocol::tel::encode_stream_head;
-    use osc_servo_core::tel::STREAM_HDR;
+    use osc_protocol::tel::stream_head;
+    use osc_servo_abi::table::TABLE_BYTES;
 
     /// A row of `layout` holding `f`'s fields at their table bytes.
     fn encode(layout: Layout, f: &TelFrame) -> Vec<u8> {
-        let mut table = vec![0u8; tel::TABLE_BYTES as usize];
+        let mut table = vec![0u8; TABLE_BYTES as usize];
         let mut put = |addr: u16, v: Option<i32>, w: usize| {
             if let Some(v) = v {
                 table[addr as usize..addr as usize + w].copy_from_slice(&v.to_le_bytes()[..w]);
@@ -545,13 +550,12 @@ mod tests {
             let mut asm = StreamAssembler::new(layout.chunks(), floor).expect("arms");
             let mut got = Vec::new();
             for (k, batch) in rows.chunks(16).enumerate() {
-                let mut p = vec![0; STREAM_HDR];
-                encode_stream_head(
+                let mut p = stream_head(
                     k as u8,
                     k == rows.len().div_ceil(16) - 1,
                     batch[0].tick as u16,
-                    &mut p,
-                );
+                )
+                .to_vec();
                 for f in batch {
                     p.extend(encode(layout, f));
                 }
@@ -582,7 +586,7 @@ mod tests {
         let mut p = vec![
             seq,
             if last {
-                osc_protocol::wire::STREAM_FLAG_LAST
+                osc_protocol::tel::STREAM_FLAG_LAST
             } else {
                 0
             },

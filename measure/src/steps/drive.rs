@@ -1,7 +1,7 @@
 //! A committed drive capture: the duty and the TEL burst's arm staged
 //! under HOLD and applied by one COMMIT, so the burst opens on the tick of
 //! the commit and the duty's edge lands inside it, at the first medium
-//! tick after (protocol sec 5.6); the rows ahead of the edge are the
+//! tick after; the rows ahead of the edge are the
 //! shaft at rest. The burst is read to LAST, then the drive ends by a zero
 //! write, or by a second committed pair, the zero and a new arm, whose
 //! burst opens on the tick the duty goes to zero.
@@ -14,7 +14,7 @@
 //! and that dead-man ([`priced_s`]).
 
 use osc_client::pipe::Pipe;
-use osc_servo_core::kernel::phases::loops::faults::BIT_DEADMAN;
+use osc_servo_abi::table::telemetry::FaultFlags;
 use serde_json::{Map, Value};
 
 use super::polarity::STALLED;
@@ -155,7 +155,7 @@ pub(crate) async fn drive<P: Pipe>(
         keep(taken, servo, &c, 0, d.plan, (t1, t2));
         c
     });
-    if faults & BIT_DEADMAN != 0 {
+    if faults & FaultFlags::DEADMAN.bits() != 0 {
         return Err(Halt::Refused(STALLED.into()));
     }
     faulted(rig, taken, &drive, faults).await?;
@@ -320,7 +320,7 @@ mod tests {
         let latch: OnSent = Box::new(|s, pipe| {
             if *s == Sent::Commit {
                 pipe.sim_mut()
-                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = BIT_DEADMAN);
+                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::DEADMAN);
             }
         });
         let d = descriptor();

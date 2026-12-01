@@ -38,7 +38,7 @@ pub const SENSE: [(&str, &str); 14] = [
     ("vmotor_bias_bot_ohm", "vmotor_bias_bot_ohm"),
 ];
 
-/// The board facts block (protocol sec 5.5), so a capture names the image
+/// The board facts block, so a capture names the image
 /// constants and the characterization its board published.
 pub const BOARD: [&str; 15] = [
     "ntc_site",

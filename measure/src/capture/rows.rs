@@ -1,12 +1,13 @@
 //! TEL rows: the four layouts identification streams, a row decoded off
-//! its chunks (protocol sec 5.6), and the CSV a capture lands as, the
+//! its chunks (protocol sec 4.4), and the CSV a capture lands as, the
 //! notebooks' own (osc-lab's `sweep.csv`), so `oscnb` reads it unchanged.
 
 use std::fmt::{self, Write as _};
 
-use osc_protocol::tel::{self, Chunk, Chunks};
-use osc_servo_core::regions::ControlTable;
-use osc_servo_core::regions::telemetry::tick_flag;
+use osc_protocol::tel::{Chunk, Chunks};
+use osc_servo_abi::table::ControlTable;
+use osc_servo_abi::table::telemetry::TickFlags;
+use osc_servo_abi::tel::ROW_BYTES_MAX;
 
 /// A table field a row may carry: its address and width.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -170,7 +171,7 @@ pub fn chunks_pairs(chunks: &Chunks) -> Vec<[u16; 2]> {
 }
 
 /// The shunt read the drive window `duty_ticks` drove: the firmware's own
-/// rule against CALIB `i_window_min_ticks` (protocol sec 5.6).
+/// rule against CALIB `i_window_min_ticks`.
 pub fn window_valid(duty_ticks: i16, i_window_min_ticks: u16) -> bool {
     duty_ticks != 0 && duty_ticks.unsigned_abs() >= i_window_min_ticks
 }
@@ -179,13 +180,13 @@ pub fn window_valid(duty_ticks: i16, i_window_min_ticks: u16) -> bool {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RowBytes {
     len: u8,
-    bytes: [u8; tel::ROW_BYTES_MAX],
+    bytes: [u8; ROW_BYTES_MAX],
 }
 
 impl RowBytes {
     pub fn new(row: &[u8]) -> Self {
         let mut r = Self::default();
-        let n = row.len().min(tel::ROW_BYTES_MAX);
+        let n = row.len().min(ROW_BYTES_MAX);
         r.bytes[..n].copy_from_slice(&row[..n]);
         r.len = n as u8;
         r
@@ -273,7 +274,7 @@ pub fn decode_row(chunks: &Chunks, i_window_min_ticks: u16, row: &[u8], tick: u6
     };
     let duty_counts = take(t::DUTY_TICKS).map(|v| v as i16);
     let valid = match (take(t::TICK_FLAGS), duty_counts) {
-        (Some(flags), _) => flags & tick_flag::I_VALID != 0,
+        (Some(flags), _) => flags & TickFlags::I_VALID.bits() != 0,
         (None, Some(d)) => window_valid(d, i_window_min_ticks),
         (None, None) => false,
     };
@@ -377,6 +378,7 @@ pub fn csv(layout: Layout, seg: u32, cmd_duty_q15: i16, rows: &[TelFrame]) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use osc_servo_abi::tel::RowCheck;
 
     #[test]
     fn reg_finds_every_field_by_its_name() {

@@ -198,10 +198,10 @@ fn under_ceiling(l: &mut Lines, v: f64, ceiling: f64) -> f64 {
     v
 }
 
-/// The longest leak the winding estimate runs, s: 2^15 SLOW periods
-/// (core `limits::tau_shift`). A time constant over it is stored as given
-/// and runs at this.
-pub const LONGEST_LEAK_S: f64 = 524.0;
+/// The longest leak the winding estimate runs, whole s: 2^15 SLOW periods
+/// (`osc_servo_abi::units::HEAT_TAU_MAX_MS`). A time constant over it is
+/// stored as given and runs at this.
+pub const LONGEST_LEAK_S: f64 = (osc_servo_abi::units::HEAT_TAU_MAX_MS / 1000) as f64;
 
 /// The profile's heat model, a line a value, after the policy's.
 fn heat_lines(l: &mut Lines, h: &HeatModel) {

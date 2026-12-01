@@ -8,8 +8,8 @@
 //! the two shapes, are the report's measure of how far the directions
 //! differ. Angles are in commutation cycles, rising with the pot.
 
-use osc_servo_core::adc::ADC_WIDE_SLOTS;
-use osc_servo_core::pos_lut::{GRID, INTERVALS};
+use osc_servo_abi::adc::ADC_WIDE_SLOTS;
+use osc_servo_abi::pos_lut::{GRID, INTERVALS};
 
 use super::widecodes::compensated;
 use super::{interp, polyfit, polyval, solve_spd};

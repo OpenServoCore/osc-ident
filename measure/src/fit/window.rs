@@ -879,7 +879,7 @@ mod tests {
 
     #[test]
     fn the_settle_gain_is_the_firmwares() {
-        use osc_servo_core::estimator::window::SettleGain;
+        use osc_servo_abi::board::SettleGain;
         const Q: &[u16] = &[37138, 35303, 34342, 33918, 33643, 33470, 33374, 33259];
         let fw = SettleGain {
             start_ticks: 40,

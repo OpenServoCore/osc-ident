@@ -6,7 +6,7 @@ use super::units::{
     ALPHA_CU, b_gain, counts_per_motor_rad, ke_v_s_per_rad, ke_vcounts, ma_to_counts, r_vcounts,
     shunt_counts_per_a, tap_counts_per_v,
 };
-use osc_servo_core::estimator::thermal::R_REF_CC;
+use osc_servo_abi::units::R_REF_CC;
 
 use super::{Ctx, Fail, Format, Kind, Rule, get, q, table};
 use crate::policy::Switch;

@@ -1205,7 +1205,7 @@ mod tests {
 
     use futures_lite::future::block_on;
     use osc_client::Client;
-    use osc_servo_core::kernel::phases::loops::faults::BIT_DEADMAN;
+    use osc_servo_abi::table::telemetry::FaultFlags;
 
     use super::*;
     use crate::sink::{MemSink, Sink};
@@ -1565,7 +1565,7 @@ mod tests {
         let latch: OnSent = Box::new(|s, pipe| {
             if *s == Sent::Commit {
                 pipe.sim_mut()
-                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = BIT_DEADMAN);
+                    .servo_table_mut(0, |t| t.telemetry.common.fault_flags = FaultFlags::DEADMAN);
             }
         });
         let mut r = run(2041, "accepted", false, latch, &AtomicBool::new(false));

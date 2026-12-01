@@ -30,7 +30,7 @@
 //! says which way the output went.
 
 use osc_client::pipe::Pipe;
-use osc_servo_core::kernel::phases::loops::faults::BIT_DEADMAN;
+use osc_servo_abi::table::telemetry::FaultFlags;
 use serde_json::{Map, Value, json};
 
 use super::{Halt, Rig, Taken, faulted, interrupted, keep_alive, rest, take_read, write};
@@ -809,7 +809,7 @@ async fn take_drive<P: Pipe>(
 ) -> Result<(Burst, Vec<String>), Halt> {
     let (b, faults) =
         take_read(rig, stream, taken, Layout::Raw, rows, duty_q15, plan, servo).await?;
-    if faults & BIT_DEADMAN != 0 {
+    if faults & FaultFlags::DEADMAN.bits() != 0 {
         return Err(Halt::Refused(STALLED.into()));
     }
     faulted(rig, taken, &b, faults).await?;
@@ -1688,7 +1688,7 @@ mod tests {
                     && payload.len() >= 2
                 {
                     let addr = u16::from_le_bytes([payload[0], payload[1]]);
-                    match Inst(*inst).opcode() {
+                    match Inst::from_byte(*inst).opcode() {
                         Some(Opcode::Read) => self.log.borrow_mut().push(Ev::Read(addr)),
                         Some(Opcode::Write) => {
                             self.log
@@ -1712,14 +1712,8 @@ mod tests {
         }
 
         fn descriptor() -> Descriptor {
-            Descriptor::parse(
-                &std::fs::read_to_string(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../descriptors/osc-servo/0.2.json"
-                ))
-                .expect("descriptor"),
-            )
-            .expect("parses")
+            Descriptor::parse(osc_servo_abi::descriptors::ALL.last().expect("descriptor"))
+                .expect("parses")
         }
 
         fn addr(d: &Descriptor, name: &str) -> u16 {
@@ -1745,7 +1739,7 @@ mod tests {
                         vdiff_counts: 0,
                         vmotor_a_trough: 773,
                         vmotor_b_trough: 772,
-                        tick_flags: 0,
+                        tick_flags: Default::default(),
                         sample_tick: i,
                     },
                     vbus_counts: 2000,
@@ -2005,8 +1999,9 @@ mod tests {
             for (at_zero, writes) in [(false, 2), (true, 4)] {
                 let latch: OnWrite = Box::new(move |a, b, pipe| {
                     if a == duty && (b == [0, 0]) == at_zero {
-                        pipe.sim_mut()
-                            .servo_table_mut(0, |t| t.telemetry.common.fault_flags = BIT_DEADMAN);
+                        pipe.sim_mut().servo_table_mut(0, |t| {
+                            t.telemetry.common.fault_flags = FaultFlags::DEADMAN
+                        });
                     }
                 });
                 let (mut c, log) = servo(&d, latch);

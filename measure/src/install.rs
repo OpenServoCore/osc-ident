@@ -492,7 +492,7 @@ async fn put<P: Pipe>(c: &mut Client<P>, id: Id, f: &Field, bytes: &[u8]) -> Res
 
 /// Fields the servo checks side against side as stored, so a change to
 /// both goes in one write: the soft limits, whose 0 / 0, off, no side
-/// reaches alone (protocol sec 5.8).
+/// reaches alone.
 const PAIRS: [[&str; 2]; 1] = [["pos_min_soft_counts", "pos_max_soft_counts"]];
 
 /// The plan's fields, in address order, as writes: both sides of a pair
@@ -684,7 +684,7 @@ async fn boot<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Option<BaudRate>, Re
 
 /// The servo [`boot`] found at `at` moved back to the run's rate, volatile:
 /// one write at `at`, never retried, and the reunion ping at the run's rate
-/// is the verdict (protocol sec 8).
+/// is the verdict.
 async fn home<P: Pipe>(
     c: &mut Client<P>,
     id: Id,
@@ -824,7 +824,7 @@ pub async fn backup<P: Pipe>(
 /// The end of a command that began on the servo's stored state, `before`
 /// (unsaved no), and left every field as it read, torque off, but for the
 /// unsaved bit its writes to stored fields set, which only a SAVE or a
-/// reboot clears (protocol sec 9.4): the servo rebooted onto that same
+/// reboot clears: the servo rebooted onto that same
 /// state, the run's rate restored, and read again. None, nothing done,
 /// where it is not so: a field that differs is one a command installed,
 /// and a servo that began unsaved held values its flash does not.
@@ -913,7 +913,7 @@ pub async fn put_back<P: Pipe>(
 /// then unless torque is off. The servo is rebooted onto its stored state,
 /// which is written to [`STORED`] and must read back the same before
 /// anything else is written; then the install, refused as any, the
-/// check, MGMT SAVE (protocol sec 9.4), a reboot, and the state it boots
+/// check, MGMT SAVE (protocol sec 8.4), a reboot, and the state it boots
 /// with to [`AFTER`], which must be the set.
 pub async fn save<P: Pipe>(
     c: &mut Client<P>,

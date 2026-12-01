@@ -6,7 +6,7 @@
 //! the kernel takes through the table's local gain itself, and the sensor
 //! screen (`limits`).
 
-use osc_servo_core::kernel::phases::loops::trajectory::GOAL_LIM_COUNTS;
+use osc_servo_abi::table::config::GOAL_LIM_COUNTS;
 
 use super::units::{counts_per_deg, deg_to_counts, medium_hz};
 use super::{Ctx, Fail, Format, Kind, Outcome, Rule, Set, get, q, table};
@@ -152,8 +152,8 @@ pub fn center_of(inputs: &Inputs) -> Option<Center> {
     center(&mut Ctx::new(inputs)).ok()
 }
 
-/// A soft limit: an end of the soft window, centered on 0 deg (protocol
-/// sec 5.8). The degrees are the table's, whose counts are linear in
+/// A soft limit: an end of the soft window, centered on 0 deg. The
+/// degrees are the table's, whose counts are linear in
 /// ripple cycles, so a half width reaches counts only through the table.
 fn soft(c: &mut Ctx, high: bool) -> Result<f64, Fail> {
     let half = width(c)?.width / 2.0 * counts_per_deg(c)?;
@@ -197,7 +197,7 @@ fn soft_max(c: &mut Ctx) -> Result<f64, Fail> {
 /// An end of the angle map, centi-deg at its stop, rising counterclockwise
 /// facing the horn: the stop's angle from 0 deg ([`center`]), so the map
 /// crosses 0 there and a host that divides its span by the stops' gets the
-/// table's counts per deg (protocol sec 5.5).
+/// table's counts per deg.
 fn angle(c: &mut Ctx, at_high: bool) -> Result<f64, Fail> {
     let zero = center(c)?.counts;
     let stop = if at_high { raw_max(c)? } else { raw_min(c)? };

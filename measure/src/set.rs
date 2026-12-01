@@ -24,7 +24,7 @@ const CLASSES: [&str; 6] = ["measured", "bench", "datasheet", "policy", "pinned"
 /// from; such a set loads as it was written.
 const WAS: [&str; 2] = ["held", "adopted"];
 
-/// Where a servo answers, not what it is (protocol sec 5): in no set.
+/// Where a servo answers, not what it is: in no set.
 pub const COMMS: [&str; 3] = ["id", "baud_rate_idx", "response_deadline_us"];
 pub const WIDE: &str = "adc_wide_mid_q4";
 /// What this tool never writes, whatever a set holds: the bus front, the
@@ -157,9 +157,9 @@ fn protection_of(name: &str) -> Value {
 /// The raw count the table reads as `counts` (oscnb `postable.Table.counts`):
 /// the line of the format between the points, inverted over every code.
 pub fn raw_at(points: &[i16; INTERVALS], counts: f64) -> f64 {
-    let grid = (1usize << osc_servo_core::pos_lut::GRID_SHIFT) as f64;
+    let grid = (1usize << osc_servo_abi::pos_lut::GRID_SHIFT) as f64;
     let c = |i: usize| points.get(i).copied().unwrap_or(0) as f64;
-    let codes: Vec<f64> = (0..=osc_servo_core::adc::ADC_MASK).map(f64::from).collect();
+    let codes: Vec<f64> = (0..=osc_servo_abi::adc::ADC_MASK).map(f64::from).collect();
     let lin: Vec<f64> = codes
         .iter()
         .map(|&r| {
@@ -170,9 +170,9 @@ pub fn raw_at(points: &[i16; INTERVALS], counts: f64) -> f64 {
     crate::fit::interp(counts, &lin, &codes, codes[0], codes[codes.len() - 1])
 }
 
-/// Where an angle map crosses 0 deg, the servo's center (protocol sec
-/// 5.5): the table count and its raw through `points`; none for a map of no
-/// span, unset.
+/// Where an angle map crosses 0 deg, the servo's center: the
+/// table count and its raw through `points`; none for a map of no span,
+/// unset.
 pub fn map_center(
     points: &[i16; INTERVALS],
     raw: (i64, i64),
@@ -629,7 +629,7 @@ pub fn text_of(f: &Field, bytes: &[u8]) -> Value {
             (((raw << shift) as i64) >> shift).into()
         }
         Kind::Uint if f.name == "gear_class" => {
-            let name = osc_client::calib::GearClass::from_byte(raw as u8).name();
+            let name = osc_client::calib::GearClass::from_u8(raw as u8).name();
             Value::String(format!("{raw} ({name})"))
         }
         Kind::Uint => raw.into(),

@@ -100,7 +100,7 @@ mod tests {
     impl Pipe for Spy {
         async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
             if let [_, _, OSC_EXCHANGE, _, _, _, _, inst, _, _, _, _, op, ..] = bytes
-                && Inst(*inst).opcode() == Some(Opcode::Mgmt)
+                && Inst::from_byte(*inst).opcode() == Some(Opcode::Mgmt)
             {
                 self.mgmt.borrow_mut().push(*op);
             }

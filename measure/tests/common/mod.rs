@@ -25,7 +25,7 @@ pub const ID: Id = Id::new(1);
 /// CONTROL's first address: below it are CONFIG and CALIB, what a set holds.
 /// CONFIG and CALIB, adjacent: the settings a set installs.
 pub const SAVED: std::ops::Range<u16> =
-    osc_servo_core::regions::CONFIG_BASE_ADDR..osc_servo_core::regions::PROFILE_BASE_ADDR;
+    osc_servo_abi::table::CONFIG_BASE_ADDR..osc_servo_abi::table::PROFILE_BASE_ADDR;
 const OSC_EXCHANGE: u8 = 0x20;
 
 pub fn path(rel: &str) -> PathBuf {
@@ -51,7 +51,8 @@ pub fn board() -> Board {
 }
 
 pub fn descriptor() -> Descriptor {
-    Descriptor::parse(&text("../descriptors/osc-servo/0.2.json")).expect("descriptor")
+    Descriptor::parse(osc_servo_abi::descriptors::ALL.last().expect("descriptor"))
+        .expect("descriptor")
 }
 
 pub fn record() -> SetFile {
@@ -210,7 +211,7 @@ impl Pipe for Spy {
         ] = bytes
         {
             let word = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
-            let ev = match Inst(*inst).opcode() {
+            let ev = match Inst::from_byte(*inst).opcode() {
                 Some(Opcode::Read) => Some(Ev::Read {
                     addr: word(payload),
                     len: word(&payload[2..]),

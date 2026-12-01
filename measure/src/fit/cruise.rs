@@ -19,7 +19,9 @@
 //! [`STEADY_TOP_PCT`]. The current a leg's gain in speed costs through the
 //! installed inertia word is reported, not taken off.
 
-use osc_servo_core::estimator::thermal::{NTC_FAULT_CC, UNSET_CC};
+use osc_servo_abi::table::telemetry::{
+    T_WINDING_NTC_FAULT_CC as NTC_FAULT_CC, T_WINDING_UNSET_CC as UNSET_CC,
+};
 
 use super::window::Settle;
 use crate::capture::rows::TelFrame;

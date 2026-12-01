@@ -26,7 +26,7 @@
 //! stretch the train is stiffer over, reads a contact the fitted samples lie
 //! past: a stall short of the stop, left out of its stop, named.
 
-use osc_servo_core::adc::ADC_WIDE_SLOTS;
+use osc_servo_abi::adc::ADC_WIDE_SLOTS;
 
 use super::widecodes::compensated;
 use super::{interp, median};

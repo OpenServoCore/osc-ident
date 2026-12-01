@@ -183,13 +183,16 @@ pub enum GearClass {
 }
 
 impl GearClass {
-    /// The byte the firmware stores (client calib.rs GearClass).
+    /// The byte the firmware stores, the code of `osc_servo_abi`'s
+    /// `GearClass`.
     pub fn byte(self) -> u8 {
+        use osc_servo_abi::table::GearClass as Code;
         match self {
-            GearClass::Unknown => 0,
-            GearClass::Plastic => 1,
-            GearClass::Metal => 2,
+            GearClass::Unknown => Code::Unknown,
+            GearClass::Plastic => Code::Plastic,
+            GearClass::Metal => Code::Metal,
         }
+        .as_u8()
     }
 }
 

@@ -12,6 +12,7 @@ use osc_measure::install::{self, AFTER, STORED, Step, check, restore, save};
 use osc_measure::pyjson;
 use osc_measure::set::SetFile;
 use osc_measure::state::{self, Record};
+use osc_servo_abi::table::telemetry::StatusFlags;
 use serde_json::json;
 
 fn field_addr(name: &str) -> (u16, u16) {
@@ -559,10 +560,9 @@ fn the_tool_has_no_factory_path() {
             .record(&d),
     )
     .expect("json");
-    c.pipe_mut()
-        .inner
-        .sim_mut()
-        .servo_table_mut(0, |t| t.telemetry.common.status_flags |= CONFIG_DEFAULTS);
+    c.pipe_mut().inner.sim_mut().servo_table_mut(0, |t| {
+        t.telemetry.common.status_flags |= StatusFlags::CONFIG_DEFAULTS
+    });
     let s = block_on(state::read(&mut c, ID, &d)).expect("state");
     assert_eq!(s.store.status & CONFIG_DEFAULTS, CONFIG_DEFAULTS);
     log.borrow_mut().clear();

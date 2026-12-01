@@ -591,10 +591,12 @@ fn field_formats_match_the_descriptor() {
     const NOT_RULES: [&str; 1] = ["adc_wide_mid_q4"];
     // a read-only board fact a set still holds, pinned to the board
     const BOARD_WORDS: [&str; 1] = ["vdd_mv"];
-    const SAVED: std::ops::Range<u32> = osc_servo_core::regions::CONFIG_BASE_ADDR as u32
-        ..osc_servo_core::regions::PROFILE_BASE_ADDR as u32;
+    const SAVED: std::ops::Range<u32> = osc_servo_abi::table::CONFIG_BASE_ADDR as u32
+        ..osc_servo_abi::table::PROFILE_BASE_ADDR as u32;
 
-    let d: Descriptor = load("../descriptors/osc-servo/0.2.json");
+    let d: Descriptor =
+        serde_json::from_str(osc_servo_abi::descriptors::ALL.last().expect("descriptor"))
+            .expect("descriptor");
     let writable: Vec<&Field> = d
         .fields
         .iter()

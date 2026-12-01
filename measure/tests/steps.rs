@@ -26,10 +26,10 @@ use osc_measure::nameplate::Nameplate;
 use osc_measure::sink::MemSink;
 use osc_measure::steps::rest::{self, ROWS, Rested};
 use osc_measure::steps::{Rig, Verdict};
-use osc_servo_core::regions::control::addr::lifecycle::{
+use osc_servo_abi::table::control::addr::lifecycle::{
     BUS_DEADMAN_TICKS, MODE, TORQUE_ENABLE as TORQUE,
 };
-use osc_servo_core::regions::control::addr::tel::{TEL_CHUNK0_ADDR as CHUNK0, TEL_COUNT};
+use osc_servo_abi::table::control::addr::tel::{TEL_CHUNK0_ADDR as CHUNK0, TEL_COUNT};
 
 const OSC_EXCHANGE: u8 = 0x20;
 
@@ -70,7 +70,7 @@ impl Pipe for Bus {
             _,
             payload @ ..,
         ] = bytes
-            && Inst(*inst).opcode() == Some(Opcode::Write)
+            && Inst::from_byte(*inst).opcode() == Some(Opcode::Write)
             && payload.len() >= 2
         {
             let addr = u16::from_le_bytes([payload[0], payload[1]]);
@@ -129,7 +129,7 @@ fn track(pot: Option<u16>, zero_w: i32) -> Vec<TelSample> {
                     vdiff_counts: 0,
                     vmotor_a_trough: at(773, 9),
                     vmotor_b_trough: at(772, 10),
-                    tick_flags: 0,
+                    tick_flags: Default::default(),
                     sample_tick: i,
                 },
                 vbus_counts: 2000,
@@ -542,12 +542,12 @@ mod probe {
     use osc_measure::state::State;
     use osc_measure::steps::probe::{self, NOT_METAL, ProbeInputs, Probed};
 
-    use osc_servo_core::regions::config::addr::limits::{
+    use osc_servo_abi::table::config::addr::limits::{
         CURRENT_LIMIT_COUNTS as CURRENT_LIMIT, DRIVE_POLARITY,
     };
-    use osc_servo_core::regions::config::addr::pos_phys::POS_MIN_PHYS_COUNTS;
-    use osc_servo_core::regions::config::addr::pos_soft::POS_MIN_SOFT_COUNTS as SOFT;
-    use osc_servo_core::regions::control::addr::burst::{BURST_ARM, BURST_DUTY_Q15};
+    use osc_servo_abi::table::config::addr::pos_phys::POS_MIN_PHYS_COUNTS;
+    use osc_servo_abi::table::config::addr::pos_soft::POS_MIN_SOFT_COUNTS as SOFT;
+    use osc_servo_abi::table::control::addr::burst::{BURST_ARM, BURST_DUTY_Q15};
 
     fn board() -> Board {
         common::board()

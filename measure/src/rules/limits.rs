@@ -4,8 +4,8 @@
 //! word. A field over the field that bounds it is stored at that bound
 //! here, or refused where no bound has a source.
 
-use osc_servo_core::kernel::phases::loops::trajectory::VEL_CAP_CPS;
-use osc_servo_core::regions::config::{STALL_TAU_TRIP_OFF, StallResponse as Response};
+use osc_servo_abi::table::config::VEL_CAP_CPS;
+use osc_servo_abi::table::config::{STALL_TAU_TRIP_OFF, StallResponse as Response};
 
 use super::units::{
     counts_per_deg, deg_to_counts, ma_to_counts, ms_to_ticks, share, shunt_counts_per_a,

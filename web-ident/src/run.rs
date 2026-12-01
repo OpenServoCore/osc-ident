@@ -21,9 +21,10 @@ use osc_measure::run::{self as of, Host, Progress, RunArgs, Store, servo_name};
 use osc_measure::sink::MemSink;
 use serde::Serialize;
 
-/// The table layouts this module knows: the CLI's, from the checked-in
-/// export.
-const DESCRIPTORS: &[&str] = &[include_str!("../../../descriptors/osc-servo/0.2.json")];
+/// The table layouts this module knows: the CLI's, the newest one
+/// osc-servo-abi ships.
+const DESCRIPTORS: &[&str] =
+    &[osc_servo_abi::descriptors::ALL[osc_servo_abi::descriptors::ALL.len() - 1]];
 
 /// The name a run's records carry.
 pub const TOOL: &str = concat!("osc-client-web-ident ", env!("CARGO_PKG_VERSION"));

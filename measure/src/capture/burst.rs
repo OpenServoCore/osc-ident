@@ -1,4 +1,4 @@
-//! The shunt burst (protocol sec 5.8): arm, poll, walk the eight readback
+//! The shunt burst: arm, poll, walk the eight readback
 //! pages, release. One capture is 960 raw ADC codes at one conversion
 //! period each, a current step sampled about 46 times a PWM period, and
 //! lands as osc-lab's `burst-K.csv`.
@@ -20,35 +20,37 @@ use std::time::Duration;
 
 use osc_client::descriptor::Descriptor;
 use osc_client::{Client, Error as BusError, Id, pipe::Pipe};
+use osc_servo_abi::table::burst::{self, BurstChans};
+use osc_servo_abi::table::telemetry::LimitFlags;
 
 use super::rows::Reg;
 use crate::state::field;
 
-pub const SAMPLES: usize = 960;
-pub const PAGE_SAMPLES: usize = 120;
-pub const PAGES: u8 = 8;
+pub const SAMPLES: usize = burst::BURST_LEN;
+pub const PAGE_SAMPLES: usize = burst::PAGE_SAMPLES;
+pub const PAGES: u8 = burst::PAGES as u8;
 /// One READ of the readback section: the page and the whole header.
 pub const READ_LEN: u16 =
     readback::RESTORE_DIR.addr + readback::RESTORE_DIR.width as u16 - readback::PAGE_ECHO.addr;
 
-pub const STATE_IDLE: u8 = 0;
-pub const STATE_DONE: u8 = 3;
-pub const STATE_REJECTED: u8 = 4;
+pub const STATE_IDLE: u8 = burst::state::IDLE;
+pub const STATE_DONE: u8 = burst::state::DONE;
+pub const STATE_REJECTED: u8 = burst::state::REJECTED;
 
-pub const CHAN_VMOTOR_A: u8 = 1 << 0;
-pub const CHAN_VMOTOR_B: u8 = 1 << 1;
-pub const CHAN_VBUS: u8 = 1 << 2;
+pub const CHAN_VMOTOR_A: u8 = BurstChans::VMOTOR_A.bits();
+pub const CHAN_VMOTOR_B: u8 = BurstChans::VMOTOR_B.bits();
+pub const CHAN_VBUS: u8 = BurstChans::VBUS.bits();
 /// Layout bit: a shunt slot ahead of every extra after the first.
-pub const CHAN_INTERLEAVE: u8 = 1 << 3;
-pub const CHAN_EXTRAS: u8 = CHAN_VMOTOR_A | CHAN_VMOTOR_B | CHAN_VBUS;
-pub const CHANS_MAX: u8 = CHAN_EXTRAS | CHAN_INTERLEAVE;
+pub const CHAN_INTERLEAVE: u8 = BurstChans::INTERLEAVE.bits();
+pub const CHAN_EXTRAS: u8 = BurstChans::EXTRAS.bits();
+pub const CHANS_MAX: u8 = BurstChans::all().bits();
 /// Both terminals at half rate each, the shunt at frame_len 2's rate.
 pub const CHANS_DIFF: u8 = CHAN_VMOTOR_A | CHAN_VMOTOR_B | CHAN_INTERLEAVE;
 
 /// The applied volts, duty times the rail, the firmware arms a burst at.
 pub const MAX_MV: f64 = 3200.0;
-/// `limit_flags` bit 3: the stall permit's grant is live.
-pub const LIMIT_PERMIT_LIVE: u8 = 1 << 3;
+/// `limit_flags` PERMIT: the stall permit's grant is live.
+pub const LIMIT_PERMIT_LIVE: u8 = LimitFlags::PERMIT.bits();
 
 /// The readback section.
 pub mod readback {
@@ -69,18 +71,9 @@ pub mod readback {
 
 use readback as reg;
 
-const fn shunts(chans: u8) -> usize {
-    let n = (chans & CHAN_EXTRAS).count_ones() as usize;
-    if chans & CHAN_INTERLEAVE != 0 && n > 0 {
-        n
-    } else {
-        1
-    }
-}
-
 /// Codes per frame for a mask: the shunts plus one per selected extra.
 pub const fn frame_len(chans: u8) -> usize {
-    shunts(chans) + (chans & CHAN_EXTRAS).count_ones() as usize
+    BurstChans::from_bits_retain(chans).frame_len() as usize
 }
 
 /// What the host read just before the arm: the burst suspends the scan.
@@ -595,8 +588,8 @@ mod tests {
     use super::*;
     use futures_lite::future::block_on;
 
-    const STATE_CAPTURING: u8 = 2;
-    const PAGE_BUSY: u8 = 0xFF;
+    const STATE_CAPTURING: u8 = burst::state::CAPTURING;
+    const PAGE_BUSY: u8 = burst::PAGE_MID_COPY;
 
     /// A servo that answers the handshake, with knobs for the failures a
     /// host must survive.

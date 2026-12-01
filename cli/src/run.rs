@@ -120,7 +120,7 @@ mod tests {
     use futures_lite::future::block_on;
     use osc_client::BaudRate;
     use osc_client::fake::{FakePipe, TelSample, TelemetryTick};
-    use osc_servo_core::regions::control::addr::lifecycle::TORQUE_ENABLE;
+    use osc_servo_abi::table::control::addr::lifecycle::TORQUE_ENABLE;
 
     use super::*;
 
@@ -166,7 +166,7 @@ mod tests {
                         vdiff_counts: 0,
                         vmotor_a_trough: at(773, 9),
                         vmotor_b_trough: at(772, 10),
-                        tick_flags: 0,
+                        tick_flags: Default::default(),
                         sample_tick: i,
                     },
                     vbus_counts: 2000,
@@ -908,7 +908,7 @@ mod parity {
                         vdiff_counts: 0,
                         vmotor_a_trough: at(773, 9),
                         vmotor_b_trough: at(772, 10),
-                        tick_flags: 0,
+                        tick_flags: Default::default(),
                         sample_tick: i,
                     },
                     vbus_counts: 2000,

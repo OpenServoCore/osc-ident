@@ -9,9 +9,10 @@
 //! fixes the constant, so it is a convex problem in the slope and the
 //! curvature alone.
 
+use osc_servo_abi::adc::ADC_BITS;
 use osc_servo_core::estimator::thermal::{NtcCfg, ntc_cc};
 
-pub const ADC_COUNTS: f64 = 4096.0;
+pub const ADC_COUNTS: f64 = (1u32 << ADC_BITS) as f64;
 const KELVIN: f64 = 273.15;
 const T25_K: f64 = 298.15;
 /// The deviation's unit inside the fit, counts: conditioning only.

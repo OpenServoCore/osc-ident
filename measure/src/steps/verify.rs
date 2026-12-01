@@ -38,7 +38,7 @@ use std::ops::Range;
 
 use osc_client::pipe::Pipe;
 use osc_client::store_state::fault;
-use osc_servo_core::regions::config::{ConfigLoopPosition, ConfigPosPhys, ConfigPosSoft};
+use osc_servo_abi::table::config::{ConfigLoopPosition, ConfigPosPhys, ConfigPosSoft};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -141,8 +141,8 @@ pub fn wide_codes(slots: &[u8]) -> Vec<WideCode> {
         .enumerate()
         .filter(|(_, v)| **v != 0)
         .map(|(k, v)| WideCode {
-            stuck: ((k as u16) << osc_servo_core::adc::ADC_WIDE_SHIFT)
-                | osc_servo_core::adc::ADC_WIDE_MASK,
+            stuck: ((k as u16) << osc_servo_abi::adc::ADC_WIDE_SHIFT)
+                | osc_servo_abi::adc::ADC_WIDE_MASK,
             skipped: *v as u16 / Q4_PER_SKIPPED,
         })
         .collect()
@@ -238,7 +238,7 @@ pub fn wide(
     let mut at = center;
     for c in codes {
         let (above, middle, below) = wide_goals(c);
-        let adc = 0..=osc_servo_core::adc::ADC_MASK as i32;
+        let adc = 0..=osc_servo_abi::adc::ADC_MASK as i32;
         if !adc.contains(&above) || !adc.contains(&below) {
             continue;
         }
@@ -526,7 +526,7 @@ pub async fn admit<P: Pipe>(
 }
 
 /// The constants whose 0 the kernel's belt refuses the closed loops on
-/// (protocol sec 5.7): a zero Ke, an unset current cap or speed ceiling.
+/// a zero Ke, an unset current cap or speed ceiling.
 /// They name the reason; `refused_modes` is the verdict.
 const BELT: [&str; 4] = [
     "recip_ke_q610",
@@ -558,7 +558,7 @@ pub(crate) fn belt(
         }
     }
     Err(Refused(format!(
-        "the servo refuses {} (refused_modes {}): {} 0, unset (protocol sec 5.7), so nothing moves; an identification sets them (`osc-ident run`)",
+        "the servo refuses {} (refused_modes {}): {} 0, unset, so nothing moves; an identification sets them (`osc-ident run`)",
         refused.join(" and "),
         state.refused_said(),
         unset.join(", ")

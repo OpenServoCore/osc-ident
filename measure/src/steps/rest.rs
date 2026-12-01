@@ -29,7 +29,7 @@ use crate::install::Refused;
 use crate::nameplate::Nameplate;
 use crate::ntc::{self, Parts, Words};
 use crate::state::{self, State, field};
-use osc_servo_core::adc::ADC_WIDE_SLOTS;
+use osc_servo_abi::adc::ADC_WIDE_SLOTS;
 
 pub const STEP: &str = "rest";
 pub const RESULT: &str = "results/rest.json";
@@ -44,7 +44,7 @@ pub const REVISION: u32 = 2;
 /// The telemetry frame's batch: a pattern in it is the frame's, not the
 /// board's.
 const FOLD: u64 = 16;
-const ADC_TOP: f64 = 4095.0;
+const ADC_TOP: f64 = osc_servo_abi::adc::ADC_MASK as f64;
 /// A count this close to a converter rail is a lead off or a short.
 const RAIL_COUNTS: f64 = 8.0;
 /// The chip's internal reference, CH32V006 datasheet nominal.
