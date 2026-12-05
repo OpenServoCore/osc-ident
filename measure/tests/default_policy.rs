@@ -1,6 +1,6 @@
 //! The Default policy's rule forms (notebooks `default-policy.json`) over
-//! the record's measured inputs: the rules give the values notebooks #178
-//! pins on the record (`tests/test_constants.py`), and the record's own
+//! the record's measured inputs: the rules give the values the notebooks
+//! pin on the record (`tests/test_constants.py`), and the record's own
 //! policy, each rule-bound value fixed, still gives the set of record.
 
 mod common;
