@@ -916,8 +916,8 @@ mod tests {
         assert!((w.t_s - 0.5 * t_run).abs() < 1e-12);
         assert!(w.travel_bound() <= runway);
 
-        // the bench run 1 pilot: 2207 counts/s up, rising in 11.5 ms,
-        // coasting 70 counts
+        // a bench pilot that runs 2207 counts/s up, rises in 11.5 ms and
+        // coasts 70 counts
         p.feed_pilot(seen(0.25, 1, 2207.0, 70.0), 0.0115);
         let rise = 3.0 * 0.0115 + 0.1;
         // the lowest level keeps the nameplate's rule, which the pilot's
@@ -951,9 +951,9 @@ mod tests {
         assert!(w.runway < 300.0 && !w.fits(), "{}", w.said());
     }
 
-    /// Bench run 2's own spins through the rule: one lower level scaled
-    /// with 1.5, two through their line with 1.25, never under the level
-    /// below's scaling.
+    /// The rule applied to the spins of a second bench run. One lower level
+    /// is scaled with 1.5 and two are scaled through their line with 1.25.
+    /// No level falls under the scaling of the level below.
     #[test]
     fn the_bounds_of_bench_run_2() {
         let travel = Travel {

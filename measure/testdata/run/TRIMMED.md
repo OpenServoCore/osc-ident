@@ -8,7 +8,7 @@ or added inside the run folder; this note and `sources.json` sit beside it.
 ## Rewritten
 
 - **Paths.** In every text file, the run folder's absolute path as the bench wrote it became `/bench/run`, and the
-  source tree the tool was built from (`.../fixture-run-f-src`, open-servo-core 76ceb7c9) became `/bench/src`.
+  source tree the tool was built from (open-servo-core 76ceb7c9) became `/bench/src`.
   That touched 29 files: in `inputs/` and `final/inputs/`, `measured.json`, `pos_lut.json`, `wide-codes.json`,
   `cross-checks.json` and `resolved.json`; `final/measured.json` and `final/set.json`; `tune/tune.json`,
   `tune/set.json` and `tune/back-off.json`; and each try's `measured.json` and `set.json`.
@@ -32,7 +32,7 @@ or added inside the run folder; this note and `sources.json` sit beside it.
   gathered again against it: the travel against the rated 180, and the pacing price, 4096 over 180 counts/deg,
   against the table's scale. The run's steps paced at 4096 over 184.33; their results say so and stay the run's.
 - **The stops by ripple.** `results/table.json` is the table step's result re-judged at revision 2 from the run's
-  full table captures (the bringup path `sources.json` gives): each stop's first contact by the motor's ripple, the
+  full table captures (not in this repository): each stop's first contact by the motor's ripple, the
   stop rungs' rows cut 4 cycles before it, the table pinned at each contact moved outward to the grid (96 and 3760
   where the run pinned it at the stops step's seats 6 and 3737), and each stop rung's reach as the revision 2 rule
   reads it. The drives, rungs' plans, path and every other key are the run's. `inputs/` and `final/inputs/`
@@ -82,4 +82,4 @@ The rows files only (`.csv.gz`, `.csv`); their `.meta.json` stay. 332 files, 24.
 | `captures/cruise` | `02-raw` to `21-raw` | 2.51 MB |
 | `tune/tries/01` to `07/captures/verify` | `01-raw` to `18-raw` in each | 16.6 MB |
 
-The full run is in the bringup repo at the path `sources.json` gives.
+The full run is not in this repository.
