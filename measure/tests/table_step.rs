@@ -561,9 +561,9 @@ fn a_fast_rung_is_counted_on_the_line_its_free_stretch_predicts() {
 /// A low-stop rung read for pot holes as the table step reads it: the
 /// whole drive, no near-stop cut, on the line the table read was seeded on
 /// (here the one the tool recorded; a constant 3.65 counts a cycle, the
-/// fast rungs' about, seeds the same line). Every cycle is the reference's
-/// (bringup `kb/scratch/pot-holes` `potholes.py`), and against the run's
-/// typical and line the dead low end flags cycles 50 and 51, one hole.
+/// fast rungs' about, seeds the same line). Every cycle matches the
+/// pot-hole reference script's. Against the run's typical and line, the
+/// dead low end flags cycles 50 and 51, which make one hole.
 #[test]
 fn the_dead_low_end_flags_the_cycles_into_the_stop() {
     let (rows, e) = low_stop("dead-low-stop");

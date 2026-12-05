@@ -1,8 +1,8 @@
-//! The table step's estimators against its offline check (bringup
-//! `kb/scratch/ident-table`), on recorded rows (`testdata/table`, written
-//! with the reference rules' values by `testdata/table/gen.py`): the 20 %
-//! one-way passes of bringup capture A give the position table, the crawl
-//! and ladder hold rows the wide codes. Each number is held within 10 % of the offline check's and
+//! The table step's estimators against an offline check of the same rules,
+//! on recorded rows (`testdata/table`). `testdata/table/gen.py` writes the
+//! rows with the reference rules' values. The 20 % one-way passes of a bench
+//! capture give the position table. The crawl and ladder hold rows give the
+//! wide codes. Each number is held within 10 % of the offline check's and
 //! close to the reference rules' own on the same rows. The pooled table's
 //! numbers are held within 10 % of the reference's, which is oscnb
 //! `position.fit_pwl` on the same samples.
@@ -601,10 +601,10 @@ fn the_crawl_set_names_carry_3_thin() {
     );
 }
 
-/// The pot-hole rule over the four clean mid-travel passes, each its own
-/// pass, none reaching a stop: every cycle inner, no hole, the noise and
-/// the line as the reference reads them (bringup `kb/scratch/pot-holes`,
-/// `run_all.py`'s ident-slice2 A reading: s 1.37, line 6.49).
+/// The pot-hole rule over the four clean mid-travel passes. Each is its own
+/// pass, and none reaches a stop. Every cycle is inner and there is no
+/// hole. The noise and the line read as the pot-hole reference script
+/// reads them on the same passes (s 1.37, line 6.49).
 #[test]
 fn the_clean_passes_hold_no_pot_hole() {
     use osc_measure::steps::table::{HoleRead, judge_pot_holes};

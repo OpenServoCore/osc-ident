@@ -13,7 +13,7 @@ use osc_measure::{Inputs, Outcome, Quantity, Source, build};
 
 /// The record's still-shaft speed, count/s: the largest observer speed
 /// over 308 hold segments of the scorecard, read off a replay of the
-/// observer by the bringup analysis of the protection screens. No step of
+/// observer in an offline analysis of the protection screens. No step of
 /// a run measures it yet.
 const STILL_OF_THE_ANALYSIS: f64 = 115.0;
 /// The worst 4-step pot run of the closed-loop rows of record, raw counts,
