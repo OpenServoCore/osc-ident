@@ -16,6 +16,8 @@
 //! field holds g plus the sample's lateness past the window's middle, the
 //! same `(1 - D) V_on` form, so the reading is the period's mean current.
 
+use osc_servo_abi::table::calib::settle_q15_at;
+
 use crate::capture::rows::TelFrame;
 
 /// Rows of the pot's median at the start and a millisecond in.
@@ -99,8 +101,8 @@ impl Method {
 }
 
 /// The image's settle gain on a crest sample: Q15 words per 8-tick band of
-/// drive width from `start_ticks`, unity past the table (core
-/// `estimator::window::SettleGain`).
+/// drive width from `start_ticks`, unity past the table, read as the abi
+/// reads CALIB's words (`table::calib::settle_q15_at`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settle {
     pub start_ticks: u16,
@@ -109,8 +111,7 @@ pub struct Settle {
 
 impl Settle {
     pub fn gain(&self, ticks: u16) -> f64 {
-        let band = (ticks.saturating_sub(self.start_ticks) >> 3) as usize;
-        self.q15.get(band).map_or(1 << 15, |&g| g as u32) as f64 / 32768.0
+        settle_q15_at(self.start_ticks, &self.q15, ticks as u32) as f64 / 32768.0
     }
 }
 
@@ -879,14 +880,15 @@ mod tests {
 
     #[test]
     fn the_settle_gain_is_the_firmwares() {
-        use osc_servo_abi::board::SettleGain;
+        use osc_servo_core::estimator::window::SettleGain;
         const Q: &[u16] = &[37138, 35303, 34342, 33918, 33643, 33470, 33374, 33259];
         let fw = SettleGain {
             start_ticks: 40,
             q15: Q,
         };
         let s = scales(1.0).settle;
-        for t in 0..200u16 {
+        assert_eq!((s.start_ticks, &s.q15[..]), (fw.start_ticks, Q));
+        for t in 0..=u16::MAX {
             assert_eq!(s.gain(t), fw.q15_at(t as u32) as f64 / 32768.0, "{t}");
         }
     }

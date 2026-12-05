@@ -60,7 +60,7 @@ impl StreamAssembler {
     /// skipped and counted), `alert` its fault bit.
     pub fn push(&mut self, stream: bool, alert: bool, payload: &[u8], out: &mut Vec<TelFrame>) {
         let Some(f) = stream
-            .then(|| tel::StreamFrame::parse(payload, self.chunks.row_bytes()))
+            .then(|| tel::StreamFrame::parse(payload, self.chunks.row_bytes()).ok())
             .flatten()
         else {
             self.skipped += 1;
