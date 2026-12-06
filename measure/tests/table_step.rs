@@ -500,8 +500,8 @@ fn drive(name: &str) -> (Vec<TelFrame>, Vec<f64>) {
 
 /// One stop, two sittings (oscnb `stopcontact` on the same rows): the pot
 /// rests 96 counts apart, the ripple puts first contact 0.6 cycles apart,
-/// 48.93 and 49.53 cycles past the pot's 300 crossing (contact-analysis:
-/// 49.3 +/- 1.28 between sittings). At the contact row the clean pot reads
+/// 48.93 and 49.53 cycles past the pot's 300 crossing (49.3 +/- 1.28
+/// between sittings). At the contact row the clean pot reads
 /// 108 and the dead one 3. Judged against the other sitting's pot seat,
 /// the stop would read moved or short.
 #[test]

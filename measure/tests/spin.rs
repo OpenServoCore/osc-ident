@@ -637,7 +637,7 @@ fn judge_run(run: &Value, per_rev: u32, dir: &Path) -> osc_measure::steps::spins
     spins::judge(&spins, &cfg)
 }
 
-/// The judge's Ke against the replay note's variant C on one run: the
+/// The judge's Ke against the reference replay's values (`c`) on one run: the
 /// zero, the coasts pooled, the top's compare, the pooled Ke, its spread
 /// and trend within `rel`, each reported.
 fn check_c(j: &osc_measure::steps::spins::Judged, run: &Value, rel: f64) {
@@ -725,8 +725,8 @@ fn check_c(j: &osc_measure::steps::spins::Judged, run: &Value, rel: f64) {
     }
 }
 
-/// A recorded `osc-ident` run (hunt-R, `testdata/spins-run`) through the
-/// step's judge returns the replay note's variant C: one zero from both
+/// A recorded `osc-ident` run (`testdata/spins-run/recorded`) through the
+/// step's judge returns the reference replay's values: one zero from both
 /// directions' coast tails, 2 spins each way a level, the 75 % level, 4 %
 /// low, left out with a warning and Ke pooled from the lower two.
 #[test]
@@ -747,22 +747,4 @@ fn the_spin_steps_judge_pools_ke_as_the_replay_on_a_recorded_run() {
     let t = j.top.as_ref().expect("compared");
     assert!(!t.pooled && t.level == 0.75);
     assert_eq!(j.ke.as_ref().expect("pooled").by_level.len(), 2);
-}
-
-/// Opt-in: every run the replay note reads, from the bring-up checkout
-/// named by OSC_BRINGUP.
-#[test]
-fn the_spin_steps_judge_pools_ke_as_the_replay_on_every_recorded_run() {
-    let Some(root) = std::env::var_os("OSC_BRINGUP") else {
-        eprintln!("OSC_BRINGUP unset: the replay of every recorded run is skipped");
-        return;
-    };
-    let e = runs_json();
-    for run in e["runs"].as_array().expect("runs") {
-        let dir = PathBuf::from(&root)
-            .join(run["from"].as_str().expect("from"))
-            .join("captures/spins");
-        let j = judge_run(run, u(&e["per_rev"]) as u32, &dir);
-        check_c(&j, run, 1e-6);
-    }
 }

@@ -137,7 +137,7 @@ fn rules_reproduce_the_set_of_record() {
     // The CONFIG the bench ran is the set's.
     let gate: BTreeMap<String, serde_json::Value> = load("testdata/mg90-d/config-main.json");
     let mut config = 0;
-    for (name, v) in gate.iter().filter(|(n, _)| *n != "source") {
+    for (name, v) in &gate {
         let want = match SOFT_SINCE_RECORD.iter().find(|(f, _)| f == name) {
             Some((_, now)) => Some(*now),
             None => v.as_i64(),

@@ -1,11 +1,11 @@
 //! The table step's estimators against an offline check of the same rules,
-//! on recorded rows (`testdata/table`). `testdata/table/gen.py` writes the
-//! rows with the reference rules' values. The 20 % one-way passes of a bench
-//! capture give the position table. The crawl and ladder hold rows give the
-//! wide codes. Each number is held within 10 % of the offline check's and
-//! close to the reference rules' own on the same rows. The pooled table's
-//! numbers are held within 10 % of the reference's, which is oscnb
-//! `position.fit_pwl` on the same samples.
+//! on recorded rows (`testdata/table`, with the reference rules' values in
+//! its `expected.json`). The 20 % one-way passes of a bench capture give
+//! the position table. The crawl and ladder hold rows give the wide codes.
+//! Each number is held within 10 % of the offline check's and close to the
+//! reference rules' own on the same rows. The pooled table's numbers are
+//! held within 10 % of the reference's, which is oscnb `position.fit_pwl`
+//! on the same samples.
 
 use std::path::PathBuf;
 

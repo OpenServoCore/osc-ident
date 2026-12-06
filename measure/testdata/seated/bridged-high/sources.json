@@ -1,5 +1,5 @@
 {
- "from": "osc-dev-v006-bringup captures/ident-onsets/run3/runs/00000000ffffffff76e5bc220ef6abcd/20261123T115451Z: captures/stops/burst-K.csv and results/stops.json, copied unchanged. A stops step refused by the two stops read the same R (low 4.184, high 3.749 ohm): at the high stop, both seats, the 40 % bursts after the first read 2.90 to 3.52 ohm against about 4.0 to 4.2 for the rest, read as a brush bridging two commutator bars at that rotor angle",
+ "from": "captures/stops/burst-K.csv and results/stops.json of one bench run, copied unchanged. A stops step refused by the two stops read the same R (low 4.184, high 3.749 ohm): at the high stop, both seats, the 40 % bursts after the first read 2.90 to 3.52 ohm against about 4.0 to 4.2 for the rest, read as a brush bridging two commutator bars at that rotor angle",
  "bursts": "burst-K.csv is stops.json seated.bursts[K]: its seat, stop, level, board NTC and after-current; the scales are seated.scales",
  "sha1": {
   "burst-0.csv": "ea7be694a61f04f0cb38bcc1ee605bd648f702f4",
