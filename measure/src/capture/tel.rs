@@ -60,7 +60,7 @@ impl StreamAssembler {
     /// skipped and counted), `alert` its fault bit.
     pub fn push(&mut self, stream: bool, alert: bool, payload: &[u8], out: &mut Vec<TelFrame>) {
         let Some(f) = stream
-            .then(|| tel::StreamFrame::parse(payload, self.chunks.row_bytes()).ok())
+            .then(|| tel::StreamFrame::parse(payload.into(), self.chunks.row_bytes()).ok())
             .flatten()
         else {
             self.skipped += 1;
@@ -84,7 +84,8 @@ impl StreamAssembler {
         self.stamp = Some((f.tick, tick));
         self.first.get_or_insert(f.tick);
         out.extend(f.rows().enumerate().map(|(i, row)| {
-            decode_row(&self.chunks, self.i_window_min_ticks, row, tick + i as u64)
+            let row: Vec<u8> = row.bytes().collect();
+            decode_row(&self.chunks, self.i_window_min_ticks, &row, tick + i as u64)
         }));
     }
 
