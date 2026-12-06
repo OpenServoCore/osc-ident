@@ -1282,19 +1282,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The verdicts the dsr-gate run recorded down the schedule (v_kp 123,
+    /// The verdicts a bench run recorded down the schedule (v_kp 123,
     /// 99 and 79 refused on rest error, 63 accepted), after a tune that
     /// accepts its first try and a final check that refuses it on rest
     /// error: the back-off settles on the fifth gain, 0.4096 of the
     /// starting gain, v_kp 63 on that run's starting gain.
     #[test]
-    fn on_dsr_gates_verdicts_the_back_off_settles_at_the_fifth_gain() {
-        let dsr: Vec<u64> = (0..5)
+    fn on_a_bench_runs_verdicts_the_back_off_settles_at_the_fifth_gain() {
+        let tries: Vec<u64> = (0..5)
             .map(|n| (tune::gain(0.602504674776334, n) * 256.0).round() as u64)
             .collect();
-        assert_eq!(dsr, [154, 123, 99, 79, 63], "dsr-gate's tries");
+        assert_eq!(tries, [154, 123, 99, 79, 63], "the bench run's tries");
 
-        let dir = scratch("finish-dsr");
+        let dir = scratch("finish-bench-verdicts");
         let g = given();
         let (root, _, mut c, _) = tuned(&dir, &g);
         let k0 = starting_gain(&root);

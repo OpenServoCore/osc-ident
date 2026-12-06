@@ -11,7 +11,7 @@
       "sd": 1.1772,
       "n": 14,
       "unit": "mA",
-      "source": "synthetic: the analyst's closed-loop line (osc-dev-v006-bringup kb/scratch/friction-spins-vs-cruise/sitting/line.csv, its valid 1500, 2150 and 4025 counts/s legs)"
+      "source": "synthetic: a closed-loop line over the valid 1500, 2150 and 4025 counts/s legs of a bench sitting"
     },
     "friction_viscous_ma_s_per_rad": {
       "value": 0.040364,
@@ -20,7 +20,7 @@
       "sd": 0.0017165,
       "n": 14,
       "unit": "mA per motor rad/s",
-      "source": "synthetic: the analyst's closed-loop line (osc-dev-v006-bringup kb/scratch/friction-spins-vs-cruise/sitting/line.csv, its valid 1500, 2150 and 4025 counts/s legs)"
+      "source": "synthetic: a closed-loop line over the valid 1500, 2150 and 4025 counts/s legs of a bench sitting"
     }
   },
   "scales": {

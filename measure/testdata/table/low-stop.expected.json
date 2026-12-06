@@ -1,6 +1,5 @@
 {
  "dead-low-stop": {
-  "source": "osc-dev-v006-bringup captures/dsr-gate/R/00000000ffffffff76e5bc220ef6abcd/20261127T040624Z/captures/table/05-raw.csv.gz",
   "sha1_source": "75b71fcbf845215d015f1368ba0dd97f818c6e73",
   "sha1_fixture": "4acbfc872230a17ae2a2b986e41e75a8546706dd",
   "rows": 12999,
@@ -682,7 +681,6 @@
   "crossings_note": "crossings run past the seat on noise (HELD rarely fires); pressed cycles read r < 1"
  },
  "clean-low-stop": {
-  "source": "osc-dev-v006-bringup captures/ident-hunt/run4/R/00000000ffffffff76e5bc220ef6abcd/20261125T194450Z/captures/table/05-raw.csv.gz",
   "sha1_source": "2e989d6fc3bfce80b83bfdaecc8f533ef60657ed",
   "sha1_fixture": "297454c5cb7319c5bb3483ce3a362112997f5944",
   "rows": 12999,

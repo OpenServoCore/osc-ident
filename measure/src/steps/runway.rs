@@ -955,7 +955,7 @@ mod tests {
     /// is scaled with 1.5 and two are scaled through their line with 1.25.
     /// No level falls under the scaling of the level below.
     #[test]
-    fn the_bounds_of_bench_run_2() {
+    fn recorded_spins_bound_each_level_by_its_scale_or_line() {
         let travel = Travel {
             lo: 108.5,
             hi: 3729.25,

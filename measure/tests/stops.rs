@@ -1,5 +1,5 @@
 //! The stops step's seated read on recorded bursts: the record's seated
-//! set, the reverse groups at the low stop of bench capture B, through the
+//! set, the reverse groups at the low stop of a bench capture, through the
 //! period-pair fit on stage 1's sense scales and the board's edge lags,
 //! window scale and terminal offset; a stage 3 stop burst as the
 //! identification notebook reads it; and a stops step's own bursts whose
@@ -21,8 +21,8 @@ use osc_measure::steps::shunt::Shunted;
 use osc_measure::steps::stops::{self, SeatShot};
 use serde_json::Value;
 
-/// The seated set of record: B's three seatings, the groups that press
-/// into the stop, and its pooled median, ohm.
+/// The seated set of record: the capture's three seatings, the groups
+/// that press into the stop, and its pooled median, ohm.
 const SEATS: [&str; 3] = ["seat-1", "seat-2", "seat-3"];
 const GROUPS: [(&str, usize); 3] = [("g3-rev-40", 1), ("g4-rev-25", 0), ("g5-rev-25-rested", 0)];
 const R_RECORD_OHM: f64 = 4.2174;
@@ -315,31 +315,6 @@ fn the_seated_pool_matches_the_record_on_its_bursts() {
     );
 }
 
-/// The same on the bringup checkout's own capture folder, when
-/// `OSC_BRINGUP` names the checkout: the committed bursts are its files.
-#[test]
-fn the_seated_pool_matches_the_record_on_the_full_capture() {
-    let Some(root) = std::env::var_os("OSC_BRINGUP") else {
-        println!("OSC_BRINGUP unset: skipped");
-        return;
-    };
-    let full = PathBuf::from(root).join("captures/ident-slice2/B/seated");
-    for seat in SEATS {
-        for (name, _) in GROUPS {
-            for k in 0..5 {
-                let rel = format!("{seat}/{name}/burst-{k}.csv");
-                assert_eq!(
-                    std::fs::read(full.join(&rel)).expect(&rel),
-                    std::fs::read(path("testdata/seated").join(&rel)).expect(&rel),
-                    "{rel} is the recorded file"
-                );
-            }
-        }
-    }
-    let r = pooled(&full);
-    assert!((r / R_RECORD_OHM - 1.0).abs() < 0.01, "pooled R {r:.4}");
-}
-
 /// A stops step's own run, its bursts as `burst-K.csv` beside its
 /// `stops.json`: each burst's shot and seat as the step took it, and the
 /// scales it read them on.
@@ -505,31 +480,4 @@ fn the_bridged_rule_replays_a_run_refused_by_the_stops_r() {
     let (v, said) = verdict(&judged, "kept bursts in the fit");
     assert!(said.contains("5 more set aside as bridged"), "{said}");
     assert_eq!(v, Verdict::NotJudged, "{said}");
-}
-
-/// The same rule on a clean stops run of the bench servo, its own
-/// bursts, when `OSC_BRINGUP` names the checkout: nothing is set aside.
-#[test]
-fn the_bridged_rule_keeps_a_clean_step_run_whole() {
-    let Some(root) = std::env::var_os("OSC_BRINGUP") else {
-        println!("OSC_BRINGUP unset: skipped");
-        return;
-    };
-    let run = PathBuf::from(root)
-        .join("captures/ident-onsets/run2/runs/00000000ffffffff76e5bc220ef6abcd/20261123T115428Z");
-    let dir = std::env::temp_dir().join(format!("osc-clean-run-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("dir");
-    std::fs::copy(run.join("results/stops.json"), dir.join("stops.json")).expect("result");
-    for k in 0..24 {
-        let n = format!("burst-{k}.csv");
-        std::fs::copy(run.join("captures/stops").join(&n), dir.join(&n)).expect(&n);
-    }
-    let (_, shots, _, scales) = step_run(&dir);
-    let mut r = seated::read(&shots, &scales);
-    let (kept, was) = (r.kept().count(), r.r(|_| true));
-    r.set_aside_bridged();
-    println!("{kept} kept, pooled {:?}", was.map(|s| s.median));
-    assert_eq!(r.bridged().count(), 0, "{:?}", r.bursts);
-    assert_eq!(r.r(|_| true), was);
-    let _ = std::fs::remove_dir_all(&dir);
 }
