@@ -656,7 +656,7 @@ async fn boot<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Option<BaudRate>, Re
         (BOOT_WAIT * BOOT_TRIES).as_secs_f64()
     );
     let Some(at) = mgmt::find_bus_baud(c).await? else {
-        c.host_baud(run).await?;
+        c.bus_baud(run).await?;
         return Err(Refused(format!(
             "{pinged}, and no ENUM answer at 1M, 0.5M, 2M or 3M either: the servo answers at no rate on this bus"
         )));
@@ -667,7 +667,7 @@ async fn boot<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Option<BaudRate>, Re
     c.pause(SWEEP_QUIET).await;
     if !roster.iter().any(|f| f.id == id) {
         let ids: Vec<String> = roster.iter().map(|f| f.id.as_byte().to_string()).collect();
-        c.host_baud(run).await?;
+        c.bus_baud(run).await?;
         return Err(Refused(format!(
             "{pinged}; at {} the bus answers ENUM, and its roster (ids: {}) holds no servo of id {}",
             mbaud(at),
