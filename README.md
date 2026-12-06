@@ -17,7 +17,7 @@ A smart servo runs its control loops on constants: the position sensor's calibra
 
 ## Getting started
 
-osc-ident needs an osc-adapter on a USB port (a WCH-LinkE with the [osc-host-ch32](https://github.com/OpenServoCore/osc-host-ch32) firmware) and a servo with metal gears and OpenServoCore firmware on its bus. The servo's output must be free to turn between its end stops, with no load on it. Some steps press the shaft against the end stops.
+osc-ident needs an osc-adapter on a USB port (a WCH-LinkE with the [osc-adapter-ch32](https://github.com/OpenServoCore/osc-adapter-ch32) firmware) and a servo with metal gears and OpenServoCore firmware on its bus. The servo's output must be free to turn between its end stops, with no load on it. Some steps press the shaft against the end stops.
 
 Install the `osc-ident` command with nightly Rust:
 
