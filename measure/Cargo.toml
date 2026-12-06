@@ -10,7 +10,7 @@ anyhow         = "1"
 flate2         = { version = "1", default-features = false, features = ["rust_backend"] }
 osc-client     = { git = "https://github.com/OpenServoCore/osc-client", branch = "main", default-features = false }
 osc-ident-inputs = { path = "../inputs", features = ["json"] }
-osc-protocol   = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main" }
+osc-protocol   = "0.1"
 osc-servo-abi  = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
 osc-servo-core = { git = "https://github.com/OpenServoCore/osc-servo-core", branch = "main" }
 serde          = { version = "1", features = ["derive"] }
