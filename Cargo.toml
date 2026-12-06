@@ -1,9 +1,42 @@
 [workspace]
 resolver = "2"
-members  = ["measure", "inputs", "cli", "web-ident"]
+members  = ["config"]
 
-# The web package ships over the network; size over speed (host-side code, no tick budget).
-[profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
+[package]
+name        = "osc-ident"
+version     = "0.1.0"
+edition     = "2024"
+description = "Servo identification: measured inputs, the nameplate, the board and a policy to the servo's constant set, by rules, and the safe path that checks, installs, saves and restores a set. The library is sans io and compiles to wasm; the osc-ident command runs it over an osc-adapter."
+license     = "MIT OR Apache-2.0"
+repository  = "https://github.com/OpenServoCore/osc-ident"
+
+[features]
+default = ["cli"]
+# The osc-ident command: its argument parser, Ctrl-C handler and the native
+# USB backend. A library user (the wasm build) turns default features off.
+cli = ["dep:clap", "dep:ctrlc", "dep:futures-lite", "osc-client/nusb"]
+
+[[bin]]
+name              = "osc-ident"
+path              = "src/bin/osc-ident/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+anyhow           = "1"
+clap             = { version = "4", features = ["derive"], optional = true }
+ctrlc            = { version = "3", optional = true }
+flate2           = { version = "1", default-features = false, features = ["rust_backend"] }
+futures-lite     = { version = "2", optional = true }
+osc-client       = { git = "https://github.com/OpenServoCore/osc-client", branch = "main", default-features = false }
+osc-ident-config = { path = "config", features = ["json"] }
+osc-protocol     = "0.1"
+osc-servo-abi    = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
+osc-servo-core   = { git = "https://github.com/OpenServoCore/osc-servo-core", branch = "main" }
+serde            = { version = "1", features = ["derive"] }
+serde_json       = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+sha1             = "0.10"
+sha2             = "0.10"
+
+[dev-dependencies]
+futures-lite = "2"
+osc-client   = { git = "https://github.com/OpenServoCore/osc-client", branch = "main", default-features = false, features = ["fake-adapter"] }
