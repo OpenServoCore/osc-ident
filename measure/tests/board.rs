@@ -1,5 +1,5 @@
 //! The board facts the servo publishes in CALIB, read
-//! off the client's simulated servo, which the board file's host mirror
+//! off the client's simulated servo, which the board config's host mirror
 //! seeds: the words step 0 keeps, and the block a capture's meta carries.
 
 mod common;
