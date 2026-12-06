@@ -416,7 +416,7 @@ async fn connect(baud: &str, id: Id) -> Result<(Client<NusbPipe>, Descriptor)> {
             Some(rate) => eprintln!("bus at {} baud", rate.as_hz()),
             None => bail!("no servo answers at any rate"),
         },
-        s => c.host_baud(parse_rate(s)?).await?,
+        s => c.bus_baud(parse_rate(s)?).await?,
     }
     let ping = match c.ping(id).await {
         Err(Error::Timeout { .. }) => c.ping(id).await,
