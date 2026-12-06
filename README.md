@@ -12,7 +12,7 @@ A smart servo runs its control loops on constants: the position sensor's calibra
 - One command runs every measurement step, computes the set, settles the speed gain with a closed-loop check and checks the final set on the servo.
 - Every step's results are kept as files in a run folder, and `osc-ident gather` and `osc-ident rules` compute the set again from them with no servo attached.
 - Installs a set only through a checked path. Every write is read back, the stored state is backed up before a save, and `osc-ident restore` puts the backup back.
-- Runs from the command line, and in the browser through the npm package that `web-ident/` builds.
+- Runs from the command line, and in the browser through [osc-ident-web](https://github.com/OpenServoCore/osc-ident-web).
 - The measurement steps that drive the motor are for servos with metal gears only.
 
 ## Getting started
@@ -22,10 +22,10 @@ osc-ident needs an osc-adapter on a USB port (a WCH-LinkE with the [osc-host-ch3
 Install the `osc-ident` command with nightly Rust:
 
 ```sh
-cargo +nightly install --git https://github.com/OpenServoCore/osc-ident osc-ident-cli
+cargo +nightly install --git https://github.com/OpenServoCore/osc-ident osc-ident
 ```
 
-The tool reads two files that describe the servo and the run. These are a servo profile and a tuning policy. [`measure/testdata/mg90-d/profile.json`](measure/testdata/mg90-d/profile.json) is a profile of an MG90 servo, and [`measure/testdata/mg90-d/default-policy.json`](measure/testdata/mg90-d/default-policy.json) is the default policy. Download copies of them from this repository, and save them as `profile.json` and `policy.json`. The examples below work on the servo with id 1. [osc-bus](https://github.com/OpenServoCore/osc-bus) lists the ids on a bus with `osc-bus discover`.
+The tool reads two files that describe the servo and the run. These are a servo profile and a tuning policy. [`testdata/mg90-d/profile.json`](testdata/mg90-d/profile.json) is a profile of an MG90 servo, and [`testdata/mg90-d/default-policy.json`](testdata/mg90-d/default-policy.json) is the default policy. Download copies of them from this repository, and save them as `profile.json` and `policy.json`. The examples below work on the servo with id 1. [osc-bus](https://github.com/OpenServoCore/osc-bus) lists the ids on a bus with `osc-bus discover`.
 
 ```sh
 # What the run will do on servo 1, with its numbers. Reads only.
@@ -43,35 +43,32 @@ osc-ident --id 1 save --set runs/<servo uid>/<UTC time>/final/set.json
 
 ### In the browser
 
-`web-ident/` holds `osc-client-web-ident`, which runs the same identification in a browser over WebUSB. The npm package `@openservocore/client-ident` is built from it with [wasm-pack](https://github.com/rustwasm/wasm-pack):
-
-```sh
-cd web-ident
-wasm-pack build --target web --out-dir pkg
-```
-
-The run screen of the [osc-web](https://github.com/OpenServoCore/osc-web) app is built on this package.
+[osc-ident-web](https://github.com/OpenServoCore/osc-ident-web) runs the same identification in a browser over WebUSB. It builds the npm package `@openservocore/client-ident`, which the run screen of the [osc-web](https://github.com/OpenServoCore/osc-web) app is built on.
 
 ## Crates
 
 | Crate | Folder | What it is |
 |-------|--------|------------|
-| `osc-measure` | `measure/` | The steps, the fits, the rules that turn a run into a constant set, the set file and the path that installs it. It does no I/O of its own, and it builds for `wasm32`. |
-| `osc-ident-inputs` | `inputs/` | The servo profile and tuning policy files: their versions, checks, migration and resolution into the values the rules read. It also builds for `wasm32`. |
-| `osc-ident-cli` | `cli/` | The `osc-ident` command line tool. |
-| `osc-client-web-ident` | `web-ident/` | The identification run in the browser. |
+| `osc-ident` | `.` | The library: the steps, the fits, the rules that turn a run into a constant set, the set file and the path that installs it. It does no I/O of its own, and it builds for `wasm32`. Also the `osc-ident` command line tool, in `src/bin/osc-ident/`. |
+| `osc-ident-config` | `config/` | The servo profile and tuning policy files: their versions, checks, migration and resolution into the values the rules read. It also builds for `wasm32`. |
+
+A crate that uses the library without the command line tool turns the default features off:
+
+```toml
+osc-ident = { git = "https://github.com/OpenServoCore/osc-ident", branch = "main", default-features = false }
+```
 
 ## Feature flags
 
 | Crate | Feature | Default | What it turns on |
 |-------|---------|---------|------------------|
-| `osc-ident-inputs` | `json` | no | Reading a file's text: the version probe and the parse. |
-| `osc-ident-inputs` | `tsify` | no | TypeScript declarations of the file types, for the exports of `osc-client-web`. |
-| `osc-client-web-ident` | `fake` | yes | A simulated servo, so the run screen and its tests run with no hardware. |
+| `osc-ident` | `cli` | yes | The `osc-ident` command: its argument parser, the Ctrl-C handler and the native USB backend of osc-client. |
+| `osc-ident-config` | `json` | no | Reading a file's text: the version probe and the parse. |
+| `osc-ident-config` | `tsify` | no | TypeScript declarations of the file types, for the exports of `osc-client-web`. |
 
 ## Concepts
 
-**The inputs.** The servo profile (`osc.servo-profile/1`) describes the servo model. It holds the values of the maker's data sheet, the gear class and ratio, the travel, the motor's brushes and rotor segments, and the winding's heat model. The tuning policy (`osc.tuning-policy/1`) says how to run the servo. It holds the run voltage, the protection limits, and the shares of the stall current and the no-load speed that the servo may use. The tool also reads the older version 0 files. These are a `nameplate.json` with a `thermal.json` beside it, and a `policy.json`. The tool has no built-in policy.
+**The config files.** The servo profile (`osc.servo-profile/1`) describes the servo model. It holds the values of the maker's data sheet, the gear class and ratio, the travel, the motor's brushes and rotor segments, and the winding's heat model. The tuning policy (`osc.tuning-policy/1`) says how to run the servo. It holds the run voltage, the protection limits, and the shares of the stall current and the no-load speed that the servo may use. The tool also reads the older version 0 files. These are a `nameplate.json` with a `thermal.json` beside it, and a `policy.json`. The tool has no built-in policy.
 
 **What touches the servo.** `rules` and `gather` work on files only. `check`, `plan` and `table` only read from the servo. `install`, `save` and `restore` write with the torque off and never drive the motor. The `step` commands, `tune` and `run` drive the motor.
 
@@ -83,7 +80,7 @@ The run screen of the [osc-web](https://github.com/OpenServoCore/osc-web) app is
 
 ## Further reading
 
-- API documentation of the library crates: `cargo doc --open -p osc-measure -p osc-ident-inputs`.
+- API documentation of the library crates: `cargo doc --open --no-default-features -p osc-ident -p osc-ident-config`.
 - [osc-client](https://github.com/OpenServoCore/osc-client): the host library that osc-ident drives the bus with.
 - [osc-bus](https://github.com/OpenServoCore/osc-bus): the tool for the other bus jobs, such as ids, bus rates and firmware updates.
 - [Control theory](https://github.com/OpenServoCore/osc-servo-core/blob/main/docs/control-theory.md): the servo's control loops, which the constant set feeds.
@@ -94,9 +91,8 @@ The run screen of the [osc-web](https://github.com/OpenServoCore/osc-web) app is
 There is no separate contributing guide. CI runs these checks on every pull request, with nightly Rust and the `wasm32-unknown-unknown` target. None of them needs hardware.
 
 - `cargo fmt --all -- --check`.
-- For each crate, `cargo clippy` with `-D warnings` and `cargo test`. The tests of `osc-measure` run against recorded runs in `measure/testdata` and against a simulated servo.
-- `cargo build --target wasm32-unknown-unknown` for `osc-measure` and `osc-ident-inputs`.
-- In `web-ident/`: `wasm-pack build --target web --out-dir pkg`, `wasm-pack test --node` and `node --test tests/*.test.mjs`.
+- For each crate, `cargo clippy` with `-D warnings` and `cargo test`. For `osc-ident`, clippy also runs with `--no-default-features`, the library alone. The tests of `osc-ident` run against recorded runs in `testdata` and against a simulated servo.
+- `cargo build --target wasm32-unknown-unknown` for the `osc-ident` library (`--lib --no-default-features`) and for `osc-ident-config`.
 
 ## License
 
