@@ -6,7 +6,9 @@
 use std::time::Duration;
 
 use osc_client::descriptor::Descriptor;
-use osc_client::{BaudRate, Client, Error, Id, Inst, Opcode, Outcome, ResultCode, pipe::Pipe};
+use osc_client::{
+    BaudRate, Client, Error, Id, Inst, Invalid, Opcode, Outcome, ResultCode, pipe::Pipe,
+};
 use osc_protocol::build;
 use osc_protocol::tel::{self, Chunks};
 use osc_servo_abi::table::{
@@ -185,7 +187,7 @@ impl Line {
 pub async fn line<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Line, Error> {
     let n = TEL_ROW_BYTES_MAX + 1 - CAPABILITY_FLAGS;
     let raw = c.read(id, CAPABILITY_FLAGS, n).await?;
-    let short = || Error::Link(osc_client::LinkError::Desync("short identity read".into()));
+    let short = || Error::UnexpectedReply("the whole identity read");
     let at = |addr: u16| raw.get((addr - CAPABILITY_FLAGS) as usize).copied();
     let caps = u32::from_le_bytes(
         raw.get(..4)
@@ -198,11 +200,8 @@ pub async fn line<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Line, Error> {
         .await?
         .first()
         .ok_or_else(short)?;
-    let baud = BaudRate::from_idx(idx).ok_or_else(|| {
-        Error::Link(osc_client::LinkError::Desync(format!(
-            "baud_rate_idx {idx}"
-        )))
-    })?;
+    let baud =
+        BaudRate::from_idx(idx).ok_or(Error::UnexpectedReply("a baud_rate_idx this host knows"))?;
     Ok(Line {
         caps,
         baud,
@@ -329,7 +328,7 @@ pub async fn stream<P: Pipe>(
     let drops_before = read_u16(c, id, d, "tel_drop_count").await?;
     let (chunk0, arm) = arm(d, layout, rows)?;
     let mut p = [0u8; 4 + 4 * tel::CHUNKS_MAX + 2];
-    let n = build::write(&mut p, chunk0, &arm).map_err(|_| Error::Servo(ResultCode::Limit))?;
+    let n = build::write(&mut p, chunk0, &arm).map_err(|_| Error::Invalid(Invalid::TooLong))?;
     let inst = Inst::instruction(Opcode::Write, 0);
     let mut b = carry(c, id, inst, &p[..n], true, cfg, layout, rows).await?;
     let drops_after = read_u16(c, id, d, "tel_drop_count").await?;
@@ -427,9 +426,10 @@ async fn carry<P: Pipe>(
     match &reply.ack {
         Some(a) if a.result == Some(ResultCode::Ok) => {}
         Some(a) => {
-            return Err(a
-                .result
-                .map_or(Error::Link(osc_client::LinkError::Malformed), Error::Servo));
+            return Err(a.result.map_or(
+                Error::UnexpectedReply("a result code the protocol defines"),
+                Error::Servo,
+            ));
         }
         None if ack => return Err(Error::Timeout { slot: 0 }),
         None => {}

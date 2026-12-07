@@ -640,6 +640,7 @@ pub fn text_of(f: &Field, bytes: &[u8]) -> Value {
                 .collect::<Vec<_>>()
                 .join(" "),
         ),
+        _ => raw.into(),
     }
 }
 
@@ -689,6 +690,7 @@ pub fn bytes_of(f: &Field, v: &Value) -> Result<Vec<u8>, SetError> {
                 .filter(|b| b.len() == f.width as usize)
                 .ok_or_else(bad);
         }
+        _ => return Err(bad()),
     };
     let w = f.width as u32;
     let (lo, hi) = match f.kind {
