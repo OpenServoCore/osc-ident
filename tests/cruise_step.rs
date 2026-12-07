@@ -34,7 +34,6 @@ use osc_ident::steps::{Rig, rest};
 use osc_ident::{Board, install::Refused};
 use serde_json::{Value, json};
 
-const OSC_EXCHANGE: u8 = 0x20;
 const TICK_HZ: f64 = 20000.0;
 /// The set of record's acceleration, counts/s a MEDIUM tick.
 const ACCEL: f64 = 10305.0 / 256.0;
@@ -217,22 +216,7 @@ impl Pipe for Bus {
             return Err(PipeError::Io("the cable came out".into()));
         }
         let mut moved = None;
-        if let [
-            _,
-            _,
-            OSC_EXCHANGE,
-            _,
-            _,
-            _,
-            _,
-            inst,
-            _,
-            _,
-            _,
-            _,
-            payload @ ..,
-        ] = bytes
-        {
+        if let Some([_, inst, payload @ ..]) = common::osc_frame(bytes) {
             let i = Inst::from_byte(*inst);
             match i.opcode() {
                 Some(Opcode::Write) if payload.len() >= 2 => {

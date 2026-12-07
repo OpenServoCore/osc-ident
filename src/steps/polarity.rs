@@ -1645,7 +1645,6 @@ mod tests {
         use crate::state::field;
         use crate::{Board, steps};
 
-        const OSC_EXCHANGE: u8 = 0x20;
         const ID: Id = Id::new(1);
         const LONG: u16 = 10_000;
         const SHORT: u16 = 1_000;
@@ -1670,21 +1669,7 @@ mod tests {
 
         impl Pipe for Spy {
             async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
-                if let [
-                    _,
-                    _,
-                    OSC_EXCHANGE,
-                    _,
-                    _,
-                    _,
-                    _,
-                    inst,
-                    _,
-                    _,
-                    _,
-                    _,
-                    payload @ ..,
-                ] = bytes
+                if let Some([_, inst, payload @ ..]) = crate::steps::testkit::osc_frame(bytes)
                     && payload.len() >= 2
                 {
                     let addr = u16::from_le_bytes([payload[0], payload[1]]);

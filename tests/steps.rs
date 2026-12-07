@@ -31,8 +31,6 @@ use osc_servo_abi::table::control::addr::lifecycle::{
 };
 use osc_servo_abi::table::control::addr::tel::{TEL_CHUNK0_ADDR as CHUNK0, TEL_COUNT};
 
-const OSC_EXCHANGE: u8 = 0x20;
-
 /// A hook on every TEL arm, its number from 1: it may reach into the rig,
 /// and fail the arm's own send.
 type Hook = Box<dyn FnMut(usize, &mut FakePipe) -> bool>;
@@ -55,21 +53,7 @@ struct Bus {
 
 impl Pipe for Bus {
     async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
-        if let [
-            _,
-            _,
-            OSC_EXCHANGE,
-            _,
-            _,
-            _,
-            _,
-            inst,
-            _,
-            _,
-            _,
-            _,
-            payload @ ..,
-        ] = bytes
+        if let Some([_, inst, payload @ ..]) = common::osc_frame(bytes)
             && Inst::from_byte(*inst).opcode() == Some(Opcode::Write)
             && payload.len() >= 2
         {

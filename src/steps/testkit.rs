@@ -10,6 +10,7 @@ use futures_lite::future::block_on;
 use osc_client::descriptor::Descriptor;
 use osc_client::fake::{FakePipe, TelSample, TelemetryTick};
 use osc_client::pipe::{Pipe, PipeError};
+use osc_client::protocol::kind::{OSC_EXCHANGE, OSC_STREAM};
 use osc_client::{BaudRate, Client, Id, Inst, Opcode};
 
 use crate::Board;
@@ -18,8 +19,17 @@ use crate::nameplate::Nameplate;
 use crate::state::{State, field};
 use crate::steps::Unit;
 
-const OSC_EXCHANGE: u8 = 0x20;
 pub const ID: Id = Id::new(1);
+
+/// The `id inst payload` of an osc request, OSC_EXCHANGE or OSC_STREAM
+/// (adapter-protocol sec 7).
+pub fn osc_frame(bytes: &[u8]) -> Option<&[u8]> {
+    match bytes {
+        [_, _, OSC_EXCHANGE, _, _, frame @ ..] => Some(frame),
+        [_, _, OSC_STREAM, _, _, _, _, _, _, frame @ ..] => Some(frame),
+        _ => None,
+    }
+}
 
 /// A write or a COMMIT as it went on the bus.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,22 +53,7 @@ pub struct Spy {
 
 impl Pipe for Spy {
     async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
-        if let [
-            _,
-            _,
-            OSC_EXCHANGE,
-            _,
-            _,
-            _,
-            _,
-            inst,
-            _,
-            _,
-            _,
-            _,
-            payload @ ..,
-        ] = bytes
-        {
+        if let Some([_, inst, payload @ ..]) = osc_frame(bytes) {
             let inst = Inst::from_byte(*inst);
             let sent = match inst.opcode() {
                 Some(Opcode::Write) if payload.len() >= 2 => Some(Sent::Write {

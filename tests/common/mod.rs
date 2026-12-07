@@ -12,6 +12,7 @@ use futures_lite::future::block_on;
 use osc_client::descriptor::Descriptor;
 use osc_client::fake::FakePipe;
 use osc_client::pipe::{Pipe, PipeError};
+use osc_client::protocol::kind::{OSC_EXCHANGE, OSC_STREAM};
 use osc_client::{BaudRate, Client, Id, Inst, MgmtOp, Opcode, mgmt};
 use osc_ident::capture::rows::TelFrame;
 use osc_ident::inputs::{Measured, ShelfRecord, ThermalInputs, Tuning};
@@ -26,7 +27,16 @@ pub const ID: Id = Id::new(1);
 /// CONFIG and CALIB, adjacent: the settings a set installs.
 pub const SAVED: std::ops::Range<u16> =
     osc_servo_abi::table::CONFIG_BASE_ADDR..osc_servo_abi::table::PROFILE_BASE_ADDR;
-const OSC_EXCHANGE: u8 = 0x20;
+
+/// The `id inst payload` of an osc request, OSC_EXCHANGE or OSC_STREAM
+/// (adapter-protocol sec 7).
+pub fn osc_frame(bytes: &[u8]) -> Option<&[u8]> {
+    match bytes {
+        [_, _, OSC_EXCHANGE, _, _, frame @ ..] => Some(frame),
+        [_, _, OSC_STREAM, _, _, _, _, _, _, frame @ ..] => Some(frame),
+        _ => None,
+    }
+}
 
 pub fn path(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)
@@ -194,22 +204,7 @@ pub struct Spy {
 
 impl Pipe for Spy {
     async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
-        if let [
-            _,
-            _,
-            OSC_EXCHANGE,
-            _,
-            _,
-            _flags,
-            _id,
-            inst,
-            _,
-            _,
-            _,
-            _,
-            payload @ ..,
-        ] = bytes
-        {
+        if let Some([_, inst, payload @ ..]) = osc_frame(bytes) {
             let word = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
             let ev = match Inst::from_byte(*inst).opcode() {
                 Some(Opcode::Read) => Some(Ev::Read {
