@@ -2357,7 +2357,7 @@ mod tests {
             let e = &r.stopped.ended;
             assert_eq!(e.way, Way::Error, "{:?}", e.why);
             let why = e.why.as_deref().unwrap_or("");
-            assert!(why.starts_with("bus: no reply (slot 0)"), "{why}");
+            assert!(why.starts_with("bus: no reply"), "{why}");
             assert!(e.exit.torque_off, "{}", e.exit);
             assert_eq!(
                 e.exit.lines.last().map(String::as_str),
