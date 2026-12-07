@@ -5,7 +5,7 @@
 //! here, or refused where no bound has a source.
 
 use osc_servo_abi::table::config::VEL_CAP_CPS;
-use osc_servo_abi::table::config::{STALL_TAU_TRIP_OFF, StallResponse as Response};
+use osc_servo_abi::table::config::{COLLISION_TRIP_OFF, StallResponse as Response};
 
 use super::units::{
     counts_per_deg, deg_to_counts, ma_to_counts, ms_to_ticks, share, shunt_counts_per_a,
@@ -160,7 +160,7 @@ fn stall_omega_max(c: &mut Ctx) -> Result<f64, Fail> {
 /// which no estimate passes.
 fn stall_tau_trip(c: &mut Ctx) -> Result<f64, Fail> {
     match get!(c, policy, collision_trip)? {
-        Switch::Off => Ok(STALL_TAU_TRIP_OFF as f64),
+        Switch::Off => Ok(COLLISION_TRIP_OFF as f64),
         Switch::On => Err(Fail::refused(
             "policy.collision_trip is on: a level of the trip has no rule yet",
         )),
