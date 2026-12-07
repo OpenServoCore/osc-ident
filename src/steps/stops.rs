@@ -1810,7 +1810,6 @@ mod tests {
     use super::*;
     use crate::sink::MemSink;
 
-    const OSC_EXCHANGE: u8 = 0x20;
     const ID: Id = Id::new(1);
 
     type Log = Rc<RefCell<Vec<(u16, Vec<u8>)>>>;
@@ -1828,21 +1827,7 @@ mod tests {
 
     impl Pipe for Spy {
         async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
-            if let [
-                _,
-                _,
-                OSC_EXCHANGE,
-                _,
-                _,
-                _,
-                _,
-                inst,
-                _,
-                _,
-                _,
-                _,
-                payload @ ..,
-            ] = bytes
+            if let Some([_, inst, payload @ ..]) = crate::steps::testkit::osc_frame(bytes)
                 && payload.len() >= 2
                 && Inst::from_byte(*inst).opcode() == Some(Opcode::Write)
             {
@@ -1850,7 +1835,7 @@ mod tests {
                 self.log.borrow_mut().push((addr, payload[2..].to_vec()));
                 (self.on_write)(addr, &payload[2..], &mut self.inner);
             }
-            if let [_, _, OSC_EXCHANGE, _, _, _, _, inst, _, _, _, _, a0, a1, ..] = bytes
+            if let Some([_, inst, a0, a1, ..]) = crate::steps::testkit::osc_frame(bytes)
                 && Inst::from_byte(*inst).opcode() == Some(Opcode::Read)
             {
                 (self.on_read)(u16::from_le_bytes([*a0, *a1]), &mut self.inner);

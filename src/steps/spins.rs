@@ -2214,7 +2214,6 @@ mod tests {
     use crate::steps::polarity::STALLED;
     use crate::steps::runway::{SpinRead, after};
 
-    const OSC_EXCHANGE: u8 = 0x20;
     const ID: Id = Id::new(1);
 
     /// A write as the servo saw it, held for a COMMIT or not, or a COMMIT.
@@ -2235,22 +2234,7 @@ mod tests {
 
     impl Pipe for Spy {
         async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
-            if let [
-                _,
-                _,
-                OSC_EXCHANGE,
-                _,
-                _,
-                _,
-                _,
-                inst,
-                _,
-                _,
-                _,
-                _,
-                payload @ ..,
-            ] = bytes
-            {
+            if let Some([_, inst, payload @ ..]) = crate::steps::testkit::osc_frame(bytes) {
                 let i = Inst::from_byte(*inst);
                 match i.opcode() {
                     Some(Opcode::Write) if payload.len() >= 2 && !i.is_status() => {

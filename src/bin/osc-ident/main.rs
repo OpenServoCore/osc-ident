@@ -742,6 +742,18 @@ fn main() -> ExitCode {
     }
 }
 
+/// The `id inst payload` of an osc request, OSC_EXCHANGE or OSC_STREAM
+/// (adapter-protocol sec 7).
+#[cfg(test)]
+fn osc_frame(bytes: &[u8]) -> Option<&[u8]> {
+    use osc_client::protocol::kind::{OSC_EXCHANGE, OSC_STREAM};
+    match bytes {
+        [_, _, OSC_EXCHANGE, _, _, frame @ ..] => Some(frame),
+        [_, _, OSC_STREAM, _, _, _, _, _, _, frame @ ..] => Some(frame),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -94,7 +94,6 @@ mod tests {
     use super::*;
 
     const ID: Id = Id::new(1);
-    const OSC_EXCHANGE: u8 = 0x20;
     /// CONFIG and CALIB, adjacent: what a set installs.
     const SAVED: std::ops::Range<u16> =
         osc_servo_abi::table::CONFIG_BASE_ADDR..osc_servo_abi::table::PROFILE_BASE_ADDR;
@@ -121,22 +120,7 @@ mod tests {
 
     impl Pipe for Spy {
         async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
-            if let [
-                _,
-                _,
-                OSC_EXCHANGE,
-                _,
-                _,
-                _,
-                _,
-                inst,
-                _,
-                _,
-                _,
-                _,
-                payload @ ..,
-            ] = bytes
-            {
+            if let Some([_, inst, payload @ ..]) = crate::osc_frame(bytes) {
                 match Inst::from_byte(*inst).opcode() {
                     Some(Opcode::Write) if payload.len() >= 2 => {
                         let addr = u16::from_le_bytes([payload[0], payload[1]]);
@@ -152,7 +136,7 @@ mod tests {
                     _ => {}
                 }
             }
-            let reboot = matches!(bytes, [_, _, OSC_EXCHANGE, _, _, _, _, inst, _, _, _, _, op, ..]
+            let reboot = matches!(crate::osc_frame(bytes), Some([_, inst, op, ..])
                 if Inst::from_byte(*inst).opcode() == Some(Opcode::Mgmt) && *op == MgmtOp::Reboot as u8);
             let sent = self.inner.send(bytes).await;
             if reboot {

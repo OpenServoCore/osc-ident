@@ -89,7 +89,6 @@ mod tests {
     use super::*;
 
     const ID: Id = Id::new(1);
-    const OSC_EXCHANGE: u8 = 0x20;
 
     /// The fake adapter, every MGMT op logged.
     struct Spy {
@@ -99,7 +98,7 @@ mod tests {
 
     impl Pipe for Spy {
         async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
-            if let [_, _, OSC_EXCHANGE, _, _, _, _, inst, _, _, _, _, op, ..] = bytes
+            if let Some([_, inst, op, ..]) = crate::osc_frame(bytes)
                 && Inst::from_byte(*inst).opcode() == Some(Opcode::Mgmt)
             {
                 self.mgmt.borrow_mut().push(*op);

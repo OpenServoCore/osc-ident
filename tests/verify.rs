@@ -220,8 +220,6 @@ fn the_whole_rung_matches_the_scorecard() {
 
 // --- the step on the simulated servo ---
 
-const OSC_EXCHANGE: u8 = 0x20;
-
 /// What the bus saw: a write (address, bytes, held), or a COMMIT.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ev {
@@ -247,22 +245,7 @@ struct Bus {
 
 impl Pipe for Bus {
     async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
-        if let [
-            _,
-            _,
-            OSC_EXCHANGE,
-            _,
-            _,
-            _,
-            _,
-            inst,
-            _,
-            _,
-            _,
-            _,
-            payload @ ..,
-        ] = bytes
-        {
+        if let Some([_, inst, payload @ ..]) = common::osc_frame(bytes) {
             let i = Inst::from_byte(*inst);
             match i.opcode() {
                 Some(Opcode::Write) if payload.len() >= 2 => {
