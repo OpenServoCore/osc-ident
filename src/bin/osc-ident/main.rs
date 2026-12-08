@@ -33,7 +33,7 @@ use futures_lite::future::block_on;
 use osc_client::descriptor::{Descriptor, Registry, Selection};
 use osc_client::nusb::NusbPipe;
 use osc_client::pipe::Pipe;
-use osc_client::{BaudRate, Client, Error, Id, mgmt};
+use osc_client::{BaudRate, Client, Error, Id};
 use osc_ident::build;
 use osc_ident::install::{self, Step};
 use osc_ident::run::{At, Host, Store, quiet, servo_name};
@@ -412,7 +412,7 @@ async fn connect(baud: &str, id: Id) -> Result<(Client<NusbPipe>, Descriptor)> {
     let mut c = Client::connect(NusbPipe::open()?).await?;
     c.set_resend(true);
     match baud {
-        "auto" => match mgmt::find_bus_baud(&mut c).await? {
+        "auto" => match c.find_bus_baud().await? {
             Some(rate) => eprintln!("bus at {} baud", rate.as_hz()),
             None => bail!("no servo answers at any rate"),
         },
@@ -746,7 +746,7 @@ fn main() -> ExitCode {
 /// (adapter-protocol sec 7).
 #[cfg(test)]
 fn osc_frame(bytes: &[u8]) -> Option<&[u8]> {
-    use osc_client::protocol::kind::{OSC_EXCHANGE, OSC_STREAM};
+    use osc_client::adapter_protocol::kind::{OSC_EXCHANGE, OSC_STREAM};
     match bytes {
         [_, _, OSC_EXCHANGE, _, _, frame @ ..] => Some(frame),
         [_, _, OSC_STREAM, _, _, _, _, _, _, frame @ ..] => Some(frame),
@@ -921,8 +921,8 @@ mod tests {
             &mut Vec::new(),
         ))
         .expect("the servo takes the set of record");
-        block_on(mgmt::save(&mut c, id)).expect("save");
-        block_on(mgmt::reboot(&mut c, id)).expect("reboot");
+        block_on(c.save(id)).expect("save");
+        block_on(c.reboot(id)).expect("reboot");
 
         let ours = files::set(&out).expect("our set");
         let checked = block_on(install::check(&mut c, id, &d, &ours)).expect("check");

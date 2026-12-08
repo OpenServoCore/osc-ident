@@ -82,7 +82,7 @@ mod tests {
     use futures_lite::future::block_on;
     use osc_client::fake::FakePipe;
     use osc_client::pipe::PipeError;
-    use osc_client::{BaudRate, Inst, MgmtOp, Opcode, mgmt};
+    use osc_client::{BaudRate, Inst, MgmtOp, Opcode};
     use osc_ident::guard::{Exit, Way};
     use osc_ident::steps::{Check, Ended, Verdict};
 
@@ -223,7 +223,7 @@ mod tests {
             &mut Vec::new(),
         ))
         .expect("the record installs");
-        block_on(mgmt::save(&mut c, ID)).expect("save");
+        block_on(c.save(ID)).expect("save");
         block_on(install::install(
             &mut c,
             ID,

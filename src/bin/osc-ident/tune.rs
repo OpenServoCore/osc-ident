@@ -84,7 +84,7 @@ mod tests {
     use futures_lite::future::block_on;
     use osc_client::fake::{FakePipe, TelSample, TelemetryTick};
     use osc_client::pipe::PipeError;
-    use osc_client::{BaudRate, Inst, MgmtOp, Opcode, mgmt};
+    use osc_client::{BaudRate, Inst, MgmtOp, Opcode};
     use osc_ident::guard::{Exit, Way};
     use osc_ident::scorecard::{self as sc, Lin};
     use osc_ident::state;
@@ -238,9 +238,9 @@ mod tests {
             &mut Vec::new(),
         ))
         .expect("the set of record installs");
-        block_on(mgmt::save(&mut c, ID)).expect("save");
+        block_on(c.save(ID)).expect("save");
         if saved != BaudRate::B3000000 {
-            let roster = block_on(mgmt::set_baud(&mut c, &[ID], BaudRate::B3000000));
+            let roster = block_on(c.set_baud(&[ID], BaudRate::B3000000));
             assert_eq!(roster.expect("baud"), [(ID, true)]);
         }
         c.pipe_mut().inner.set_track(0, resting(MID_POT));
@@ -270,7 +270,7 @@ mod tests {
             rebooted: Box::new(|_| {}),
         }))
         .expect("connect");
-        let roster = block_on(mgmt::set_baud(&mut c, &[ID], BaudRate::B3000000));
+        let roster = block_on(c.set_baud(&[ID], BaudRate::B3000000));
         assert_eq!(roster.expect("baud"), [(ID, true)]);
         c.pipe_mut().inner.set_track(0, resting(MID_POT));
         let table = files::table(&testdata("mg90-d/pos_lut.json")).expect("table");

@@ -9,11 +9,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use futures_lite::future::block_on;
+use osc_client::adapter_protocol::kind::{OSC_EXCHANGE, OSC_STREAM};
 use osc_client::descriptor::Descriptor;
 use osc_client::fake::FakePipe;
 use osc_client::pipe::{Pipe, PipeError};
-use osc_client::protocol::kind::{OSC_EXCHANGE, OSC_STREAM};
-use osc_client::{BaudRate, Client, Id, Inst, MgmtOp, Opcode, mgmt};
+use osc_client::{BaudRate, Client, Id, Inst, MgmtOp, Opcode};
 use osc_ident::capture::rows::TelFrame;
 use osc_ident::inputs::{Measured, ShelfRecord, ThermalInputs, Tuning};
 use osc_ident::install::{self, Step};
@@ -291,7 +291,7 @@ pub fn on_record() -> (Client<Spy>, Log) {
         &mut steps,
     ))
     .expect("the set of record installs");
-    block_on(mgmt::save(&mut c, ID)).expect("save");
+    block_on(c.save(ID)).expect("save");
     log.borrow_mut().clear();
     (c, log)
 }

@@ -6,7 +6,6 @@ mod common;
 
 use common::*;
 use futures_lite::future::block_on;
-use osc_client::pos_lut;
 use osc_client::store_state::{CALIB_DEFAULTS, CONFIG_DEFAULTS, UNSAVED};
 use osc_ident::install::{self, AFTER, STORED, Step, check, restore, save};
 use osc_ident::pyjson;
@@ -179,7 +178,7 @@ fn the_table_lands_live_and_the_install_reads_unsaved() {
     let (r, steps) = install_set(&mut c, &rec);
     r.expect("installs");
     assert!(wrote(&steps).iter().any(|w| w == "table"));
-    let lut = block_on(pos_lut::read(&mut c, ID, &d)).expect("lut");
+    let lut = block_on(c.pos_lut(ID, &d)).expect("lut");
     assert!(lut.live());
     assert_eq!(lut.points, table().points);
     let checked = block_on(check(&mut c, ID, &d, &rec)).expect("check");
@@ -274,7 +273,7 @@ fn save_writes_the_backup_before_anything_else() {
     assert_eq!(stored.doc["fields"]["raw_max"], json!(4095));
     assert_eq!(stored.doc["raw"], before.record(&d)["raw"]);
     assert!(sink.files.contains_key(AFTER));
-    block_on(osc_client::mgmt::reboot(&mut c, ID)).expect("reboot");
+    block_on(c.reboot(ID)).expect("reboot");
     let checked = block_on(check(&mut c, ID, &d, &rec)).expect("check");
     assert!(
         checked.clean(),
@@ -342,7 +341,7 @@ fn save_on_a_factory_fresh_servo_saves_and_boots_clean() {
     let stored: serde_json::Value = serde_json::from_slice(&sink.files[STORED]).expect("json");
     assert_eq!(stored["settings"], "defaults: CONFIG, CALIB");
 
-    block_on(osc_client::mgmt::reboot(&mut c, ID)).expect("reboot");
+    block_on(c.reboot(ID)).expect("reboot");
     let checked = block_on(check(&mut c, ID, &d, &rec)).expect("check");
     assert!(
         checked.clean(),

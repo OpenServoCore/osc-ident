@@ -841,7 +841,7 @@ mod parity {
     use osc_client::BaudRate;
     use osc_client::descriptor::Descriptor;
     use osc_client::fake::{FakePipe, TelSample, TelemetryTick};
-    use osc_client::{Client, Id, mgmt};
+    use osc_client::{Client, Id};
     use osc_ident::guard::{Exit, Way};
     use osc_ident::install::{self, Refused};
     use osc_ident::run::{self as of, Host, RunArgs, Store};
@@ -1092,7 +1092,7 @@ mod parity {
             &mut Vec::new(),
         ))
         .expect("the record installs");
-        block_on(mgmt::save(&mut c, ID)).expect("save");
+        block_on(c.save(ID)).expect("save");
         block_on(install::install(
             &mut c,
             ID,
@@ -1599,7 +1599,7 @@ mod parity {
         let mut now = was.clone();
         now[0] = now[0].wrapping_add(1);
         block_on(c.write(ID, f.addr, &now)).expect("write");
-        block_on(mgmt::save(&mut c, ID)).expect("save");
+        block_on(c.save(ID)).expect("save");
         let r = resumed(c, &root);
         let e = format!("{:#}", r.out.expect_err("refused"));
         assert!(
