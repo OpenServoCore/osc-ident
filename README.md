@@ -70,6 +70,8 @@ osc-ident = { git = "https://github.com/OpenServoCore/osc-ident", branch = "main
 
 **The config files.** The servo profile (`osc.servo-profile/1`) describes the servo model. It holds the values of the maker's data sheet, the gear class and ratio, the travel, the motor's brushes and rotor segments, and the winding's heat model. The tuning policy (`osc.tuning-policy/1`) says how to run the servo. It holds the run voltage, the protection limits, and the shares of the stall current and the no-load speed that the servo may use. The tool also reads the older version 0 files. These are a `nameplate.json` with a `thermal.json` beside it, and a `policy.json`. The tool has no built-in policy.
 
+**More than one adapter.** The tool uses the first adapter that it finds. On a computer with more than one adapter, `--adapter <serial>` picks the adapter by its USB serial number. `osc-bus adapters` lists the adapters with their serial numbers.
+
 **What touches the servo.** `rules` and `gather` work on files only. `check`, `plan` and `table` only read from the servo. `install`, `save` and `restore` write with the torque off and never drive the motor. The `step` commands, `tune` and `run` drive the motor.
 
 **The run folder.** Each run writes to its own folder, `<out>/<servo uid>/<UTC time>/`. It holds each step's results, the gathered inputs in `inputs/`, the speed gain tries in `tune/` and the final set and its check in `final/`. Ctrl-C stops a step between two measurements. `run --resume <folder>` continues a stopped run from its first step that was not accepted.
