@@ -61,6 +61,10 @@ struct Cli {
     /// The bus rate: `auto` finds it, else 500000, 1000000, 2000000 or 3000000.
     #[arg(long, global = true, default_value = "auto")]
     baud: String,
+    /// USB serial number of the adapter to use, as `osc-bus adapters` lists
+    /// it; the first adapter found by default.
+    #[arg(long, global = true, value_name = "SERIAL")]
+    adapter: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -408,10 +412,17 @@ fn parse_rate(s: &str) -> Result<BaudRate> {
         .ok_or_else(|| anyhow::anyhow!("unsupported baud {bps}"))
 }
 
-async fn connect(baud: &str, id: Id) -> Result<(Client<NusbPipe>, Descriptor)> {
-    let mut c = Client::connect(NusbPipe::open()?).await?;
+fn open(adapter: Option<&str>) -> Result<NusbPipe> {
+    Ok(match adapter {
+        Some(serial) => NusbPipe::open_serial(serial)?,
+        None => NusbPipe::open()?,
+    })
+}
+
+async fn connect(cli: &Cli, id: Id) -> Result<(Client<NusbPipe>, Descriptor)> {
+    let mut c = Client::connect(open(cli.adapter.as_deref())?).await?;
     c.set_resend(true);
-    match baud {
+    match cli.baud.as_str() {
         "auto" => match c.find_bus_baud().await? {
             Some(rate) => eprintln!("bus at {} baud", rate.as_hz()),
             None => bail!("no servo answers at any rate"),
@@ -547,11 +558,11 @@ fn run(cli: &Cli) -> Result<bool> {
             Ok(true)
         }
         Cmd::Check { set } => block_on(async {
-            let (mut c, d) = connect(&cli.baud, id).await?;
+            let (mut c, d) = connect(cli, id).await?;
             check(&mut c, id, &d, set).await
         }),
         Cmd::Table { json } => block_on(async {
-            let (mut c, d) = connect(&cli.baud, id).await?;
+            let (mut c, d) = connect(cli, id).await?;
             let t = table::read(&mut c, id, &d).await?;
             if let Some(w) = t.warning() {
                 eprintln!("{w}");
@@ -566,7 +577,7 @@ fn run(cli: &Cli) -> Result<bool> {
         Cmd::Plan { i } => {
             let inputs = i.load()?;
             block_on(async {
-                let (mut c, d) = connect(&cli.baud, id).await?;
+                let (mut c, d) = connect(cli, id).await?;
                 let (lines, starts) = steps::plan(&mut c, id, &d, &inputs).await?;
                 for l in &lines {
                     println!("{l}");
@@ -587,7 +598,7 @@ fn run(cli: &Cli) -> Result<bool> {
             ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))
                 .context("installing the Ctrl-C handler")?;
             block_on(async {
-                let (mut c, d) = connect(&cli.baud, id).await?;
+                let (mut c, d) = connect(cli, id).await?;
                 let servo = servo_name(&mut c, id).await?;
                 let before = osc_ident::state::read(&mut c, id, &d).await?;
                 let ran = async {
@@ -652,7 +663,7 @@ fn run(cli: &Cli) -> Result<bool> {
             ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))
                 .context("installing the Ctrl-C handler")?;
             block_on(async {
-                let (mut c, d) = connect(&cli.baud, id).await?;
+                let (mut c, d) = connect(cli, id).await?;
                 let (lines, accepted) =
                     tune::tune(&mut c, id, &d, inputs, out, *tries, &STOP).await?;
                 for l in &lines {
@@ -679,7 +690,7 @@ fn run(cli: &Cli) -> Result<bool> {
             ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))
                 .context("installing the Ctrl-C handler")?;
             block_on(async {
-                let (mut c, d) = connect(&cli.baud, id).await?;
+                let (mut c, d) = connect(cli, id).await?;
                 let servo = servo_name(&mut c, id).await?;
                 let before = osc_ident::state::read(&mut c, id, &d).await?;
                 let ran = run::resume(&mut c, id, &d, &a, root, &servo, &STOP)
@@ -713,7 +724,7 @@ fn run(cli: &Cli) -> Result<bool> {
             ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))
                 .context("installing the Ctrl-C handler")?;
             block_on(async {
-                let (mut c, d) = connect(&cli.baud, id).await?;
+                let (mut c, d) = connect(cli, id).await?;
                 let servo = servo_name(&mut c, id).await?;
                 let before = osc_ident::state::read(&mut c, id, &d).await?;
                 let ran = run::run(&mut c, id, &d, &a, &servo, &STOP)
@@ -728,7 +739,7 @@ fn run(cli: &Cli) -> Result<bool> {
             })
         }
         cmd => block_on(async {
-            let (mut c, d) = connect(&cli.baud, id).await?;
+            let (mut c, d) = connect(cli, id).await?;
             write_verb(&mut c, id, &d, cmd).await?;
             Ok(true)
         }),
@@ -792,6 +803,19 @@ mod tests {
         ));
         let cli = Cli::try_parse_from(["osc-ident", "table", "--json"]).expect("table parses");
         assert!(matches!(cli.cmd, Cmd::Table { json: true }));
+    }
+
+    /// `--adapter` names the adapter by its serial number, before or after
+    /// the command; without it the tool opens the first adapter.
+    #[test]
+    fn the_adapter_option_names_the_adapter() {
+        let cli = Cli::try_parse_from(["osc-ident", "table"]).expect("parses");
+        assert_eq!(cli.adapter, None);
+        let cli = Cli::try_parse_from(["osc-ident", "--adapter", "A1B2", "table"]).expect("parses");
+        assert_eq!(cli.adapter.as_deref(), Some("A1B2"));
+        let cli = Cli::try_parse_from(["osc-ident", "check", "--set", "s.json", "--adapter=C3"])
+            .expect("parses");
+        assert_eq!(cli.adapter.as_deref(), Some("C3"));
     }
 
     /// `--profile` names the same file `--nameplate` does, on every command
