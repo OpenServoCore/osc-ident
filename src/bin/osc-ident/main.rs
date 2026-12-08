@@ -457,7 +457,11 @@ async fn check<P: Pipe>(
     let set = files::set(set_path)?;
     let checked = install::check(c, id, d, &set).await?;
     for line in install::check_lines(&checked, &set) {
-        println!("{line}");
+        if line.ends_with(osc_client::store_state::REFUSED) {
+            println!("{line}: osc-ident run");
+        } else {
+            println!("{line}");
+        }
     }
     Ok(checked.clean())
 }

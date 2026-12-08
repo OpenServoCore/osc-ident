@@ -226,7 +226,7 @@ impl Table {
     pub fn warning(&self) -> Option<String> {
         (!self.store.loaded()).then(|| {
             format!(
-                "warning: id {}: settings {} - {}",
+                "warning: id {}: settings {} - {}: osc-ident run, then osc-ident save",
                 self.id.as_byte(),
                 self.store.settings(),
                 osc_client::store_state::DEFAULTS
