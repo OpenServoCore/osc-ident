@@ -418,11 +418,7 @@ async fn carry<P: Pipe>(
         tick_hz,
     } = *cfg;
     let window = window(rows, tick_hz);
-    let guard = c.guard();
-    c.set_guard(window + Duration::from_secs(1));
-    let reply = c.exchange_stream(id, inst, payload, window).await;
-    c.set_guard(guard);
-    let reply = reply?;
+    let reply = c.exchange_stream(id, inst, payload, window).await?;
     match &reply.ack {
         Some(a) if a.result == Some(ResultCode::Ok) => {}
         Some(a) => {
