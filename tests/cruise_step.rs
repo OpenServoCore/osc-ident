@@ -21,7 +21,7 @@ use common::{ID, descriptor, record, table};
 use futures_lite::future::block_on;
 use osc_client::fake::{FakePipe, TelSample, TelemetryTick};
 use osc_client::pipe::{Pipe, PipeError};
-use osc_client::{BaudRate, Client, Inst, Opcode, mgmt};
+use osc_client::{BaudRate, Client, Inst, Opcode};
 use osc_ident::fit::cruise as cruise_fit;
 use osc_ident::guard::Way;
 use osc_ident::install;
@@ -300,7 +300,7 @@ fn servo(pot: u16, hook: Hook) -> (Client<Bus>, Log) {
         &mut Vec::new(),
     ))
     .expect("the set of record installs");
-    block_on(mgmt::save(&mut c, ID)).expect("save");
+    block_on(c.save(ID)).expect("save");
     let s = block_on(state::read(&mut c, ID, &d)).expect("state");
     let lin = Lin::new(s.lut.effective(), s.slots(&d).as_deref());
     let mut inverse: Vec<(f64, u16)> = (0..4096u16).map(|r| (lin.counts(r), r)).collect();

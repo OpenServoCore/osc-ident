@@ -10,8 +10,8 @@ use std::fmt;
 use std::time::Duration;
 
 use osc_client::descriptor::{Descriptor, Field};
-use osc_client::pos_lut::{self, INTERVALS};
-use osc_client::{BaudRate, Client, Error, Id, mgmt, pipe::Pipe};
+use osc_client::pos_lut::INTERVALS;
+use osc_client::{BaudRate, Client, Error, Id, pipe::Pipe};
 use serde_json::Value;
 
 use crate::pyjson::dumps;
@@ -320,7 +320,7 @@ pub async fn saved_line<P: Pipe>(
     id: Id,
     d: &Descriptor,
 ) -> Result<String, Error> {
-    let s = osc_client::store_state::read(c, id, d).await?;
+    let s = c.store_state(id, d).await?;
     Ok(format!(
         "saved: after a reboot the servo reads as the set, settings {}",
         s.settings()
@@ -573,7 +573,7 @@ async fn apply<P: Pipe>(
     }
     if let Some(points) = &p.table {
         *written = true;
-        pos_lut::write(c, id, d, points).await?;
+        c.pos_lut_write(id, d, points).await?;
         steps.push(Step::Table {
             from: state.table_state().into(),
             to: set.table().0.into(),
@@ -640,7 +640,7 @@ fn mbaud(r: BaudRate) -> String {
 /// roster there by its id. `Some` is the rate it answers at, the host left
 /// there for the caller's reads ahead of [`home`].
 async fn boot<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Option<BaudRate>, Refused> {
-    mgmt::reboot(c, id).await?;
+    c.reboot(id).await?;
     let run = c.info().bps;
     let silent = match await_boot(c, id).await {
         Ok(()) => return Ok(None),
@@ -655,13 +655,13 @@ async fn boot<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Option<BaudRate>, Re
         mbaud(run),
         (BOOT_WAIT * BOOT_TRIES).as_secs_f64()
     );
-    let Some(at) = mgmt::find_bus_baud(c).await? else {
+    let Some(at) = c.find_bus_baud().await? else {
         c.bus_baud(run).await?;
         return Err(Refused(format!(
             "{pinged}, and no ENUM answer at 1M, 0.5M, 2M or 3M either: the servo answers at no rate on this bus"
         )));
     };
-    let roster = mgmt::discover(c).await?;
+    let roster = c.discover().await?;
     // The first unicast right behind a discover sweep is lost about one
     // run in twenty; one sent 5 s after it was observed clean.
     c.pause(SWEEP_QUIET).await;
@@ -695,7 +695,7 @@ async fn home<P: Pipe>(
     let (Some(at), Some(run)) = (at, BaudRate::from_hz(run)) else {
         return Ok(());
     };
-    let roster = mgmt::set_baud(c, &[id], run).await?;
+    let roster = c.set_baud(&[id], run).await?;
     if roster.iter().all(|(_, alive)| *alive) {
         steps.push(Step::Moved { at, run });
         return Ok(());
@@ -944,7 +944,7 @@ pub async fn save<P: Pipe>(
     if let Some(why) = check(c, id, d, set).await?.unsaveable() {
         return Err(rebooted(c, id, Refused(why), steps).await);
     }
-    if let Err(e) = mgmt::save(c, id).await {
+    if let Err(e) = c.save(id).await {
         let why = Refused(format!(
             "the servo refused the SAVE ({e}): nothing was saved"
         ));

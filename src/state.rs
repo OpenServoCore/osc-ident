@@ -3,8 +3,8 @@
 //! (`scorecard.servo_state`), so `oscnb.constants restore` reads it too.
 
 use osc_client::descriptor::{Access, Descriptor, Field};
-use osc_client::pos_lut::{self, INTERVALS, PosLut};
-use osc_client::store_state::{self, StoreState};
+use osc_client::pos_lut::{INTERVALS, PosLut};
+use osc_client::store_state::StoreState;
 use osc_client::{Client, Error, Id, pipe::Pipe};
 use osc_servo_abi::table::{IDENTITY_BASE_ADDR, IDENTITY_REGION_SIZE};
 use serde_json::{Map, Value, json};
@@ -69,8 +69,8 @@ pub async fn read<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Result<
     let (base, end) = saved_run(d)?;
     let identity = c.read_span(id, IDENTITY_BASE_ADDR, IDENTITY_END).await?;
     let raw = c.read_span(id, base, end).await?;
-    let lut = pos_lut::read(c, id, d).await?;
-    let store = store_state::read(c, id, d).await?;
+    let lut = c.pos_lut(id, d).await?;
+    let store = c.store_state(id, d).await?;
     let unsaved = store.unsaved();
     let torque = field(d, TORQUE)?;
     let torque = c
@@ -383,9 +383,7 @@ mod tests {
         ] {
             assert!(!fields.contains_key(name), "{name} is not saved");
         }
-        let fw = block_on(osc_client::common::identity(&mut c, ID))
-            .expect("identity")
-            .fw;
+        let fw = block_on(c.identity(ID)).expect("identity").fw;
         assert_eq!(fields["firmware_version"], json!(fw));
         let writable = r["writable"].as_array().expect("writable");
         assert!(!writable.contains(&json!("firmware_version")));

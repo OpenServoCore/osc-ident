@@ -22,7 +22,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, Result, bail};
 use osc_client::descriptor::Descriptor;
 use osc_client::pipe::Pipe;
-use osc_client::{Client, Id, mgmt};
+use osc_client::{Client, Id};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -140,7 +140,8 @@ fn tell_end(feed: &dyn Fn(&Progress), step: &'static str, entry: &Value) {
 /// Refused when the discovery fails or names no servo of `id`: the servo
 /// answered its id a moment ago, so something is already wrong.
 pub async fn servo_name<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<String> {
-    let found = mgmt::discover(c)
+    let found = c
+        .discover()
         .await
         .with_context(|| format!("the discovery of servo {} failed", id.as_byte()))?;
     match found.iter().find(|f| f.id == id) {

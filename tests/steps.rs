@@ -17,7 +17,7 @@ use common::{ID, descriptor, record, table};
 use futures_lite::future::block_on;
 use osc_client::fake::{FakePipe, TelSample, TelemetryTick};
 use osc_client::pipe::{Pipe, PipeError};
-use osc_client::{BaudRate, Client, Inst, Opcode, mgmt};
+use osc_client::{BaudRate, Client, Inst, Opcode};
 use osc_ident::capture::burst;
 use osc_ident::capture::meta::gunzip;
 use osc_ident::guard::Way;
@@ -156,7 +156,7 @@ fn servo_with_vref(
         &mut Vec::new(),
     ))
     .expect("the set of record installs");
-    block_on(mgmt::save(&mut c, ID)).expect("save");
+    block_on(c.save(ID)).expect("save");
     c.pipe_mut().inner.set_track(0, track);
     c.pipe_mut()
         .inner
@@ -551,7 +551,7 @@ mod probe {
         let rest: serde_json::Value =
             serde_json::from_slice(&sink.files[rest::RESULT]).expect("rest.json");
         if rate != BaudRate::B3000000 {
-            block_on(mgmt::set_baud(&mut c, &[ID], rate)).expect("baud");
+            block_on(c.set_baud(&[ID], rate)).expect("baud");
         }
         writes.borrow_mut().clear();
         (c, writes, rest)

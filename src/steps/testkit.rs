@@ -7,10 +7,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use futures_lite::future::block_on;
+use osc_client::adapter_protocol::kind::{OSC_EXCHANGE, OSC_STREAM};
 use osc_client::descriptor::Descriptor;
 use osc_client::fake::{FakePipe, TelSample, TelemetryTick};
 use osc_client::pipe::{Pipe, PipeError};
-use osc_client::protocol::kind::{OSC_EXCHANGE, OSC_STREAM};
 use osc_client::{BaudRate, Client, Id, Inst, Opcode};
 
 use crate::Board;
