@@ -37,6 +37,7 @@ fn shots(src: &Value) -> Vec<Shot> {
                 n: out.len() + 1,
                 set: 0,
                 duty_q15: duty,
+                polarity: true,
                 start: f64::NAN,
                 on_s: f64::NAN,
                 rows,

@@ -36,6 +36,8 @@ pub const FENCE: f64 = (1u32 << 25) as f64;
 pub struct Segment<'a> {
     pub seg: u32,
     pub cmd_duty_q15: i16,
+    /// The `drive_polarity` it was driven on; false swaps the taps.
+    pub polarity: bool,
     pub rows: &'a [TelFrame],
 }
 
@@ -247,7 +249,8 @@ pub fn onsets(cap: usize, segs: &[Segment], m: &Method) -> Result<Vec<Onset>, Wi
         let w = &s.rows[..(on + m.after).min(s.rows.len())];
         let sgn = s.rows[on].duty_counts.map_or(0, |d| d.signum() as i8);
         let (pre, post) = w.split_at(on);
-        let vd = |r: &TelFrame| Some((r.vmotor_a? as f64 - r.vmotor_b? as f64) * sgn as f64);
+        let bridge = if s.polarity { sgn } else { -sgn };
+        let vd = |r: &TelFrame| Some((r.vmotor_a? as f64 - r.vmotor_b? as f64) * bridge as f64);
         let pre_vd_max = if pre.is_empty() {
             None
         } else {
@@ -908,6 +911,7 @@ mod tests {
             .map(|(i, rows)| Segment {
                 seg: i as u32 + 1,
                 cmd_duty_q15: 8191,
+                polarity: true,
                 rows,
             })
             .collect();
@@ -929,6 +933,42 @@ mod tests {
     }
 
     #[test]
+    fn reversed_motor_leads_read_the_same_term() {
+        let m = method();
+        let s = scales(1.0e5);
+        let read = |polarity: bool| {
+            let segs: Vec<Vec<TelFrame>> = [1i16, -1]
+                .iter()
+                .map(|&sgn| {
+                    let mut rows = segment(sgn, 0.79e-3, 4.38, 3.8e-3, &s);
+                    if !polarity {
+                        for r in &mut rows {
+                            std::mem::swap(&mut r.vmotor_a, &mut r.vmotor_b);
+                        }
+                    }
+                    rows
+                })
+                .collect();
+            let view: Vec<Segment> = segs
+                .iter()
+                .enumerate()
+                .map(|(i, rows)| Segment {
+                    seg: i as u32 + 1,
+                    cmd_duty_q15: 8191,
+                    polarity,
+                    rows,
+                })
+                .collect();
+            let mut ons = onsets(0, &view, &m).expect("onsets");
+            gate(&mut ons, &m);
+            fit(&ons, &s, &m).expect("fits")
+        };
+        let w = read(false);
+        assert_eq!(w, read(true));
+        assert!(w.v_on_v > 0.0 && w.g_s > 0.0, "{} {}", w.v_on_v, w.g_s);
+    }
+
+    #[test]
     fn nothing_to_fit_is_an_error_never_a_panic() {
         let m = method();
         let s = scales(1135.0);
@@ -941,6 +981,7 @@ mod tests {
             let seg = Segment {
                 seg: 1,
                 cmd_duty_q15: 8191,
+                polarity: true,
                 rows,
             };
             let mut ons = onsets(0, &[seg], &m)?;
@@ -962,6 +1003,7 @@ mod tests {
         let seg = Segment {
             seg: 1,
             cmd_duty_q15: 8191,
+            polarity: true,
             rows: &rows,
         };
         let mut ons = onsets(0, &[seg], &m).expect("onsets");
@@ -977,6 +1019,7 @@ mod tests {
         let brake = Segment {
             seg: 1,
             cmd_duty_q15: 0,
+            polarity: true,
             rows: &rows,
         };
         assert_eq!(onsets(0, &[brake], &m), Ok(vec![]));
