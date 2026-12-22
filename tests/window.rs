@@ -61,6 +61,7 @@ fn segments(sw: &[(u32, i16, Vec<TelFrame>)]) -> Vec<Segment<'_>> {
         .map(|(seg, cmd, rows)| Segment {
             seg: *seg,
             cmd_duty_q15: *cmd,
+            polarity: true,
             rows,
         })
         .collect()

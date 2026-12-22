@@ -309,6 +309,8 @@ pub struct Shot {
     pub n: usize,
     pub set: usize,
     pub duty_q15: i16,
+    /// The `drive_polarity` it was driven on.
+    pub polarity: bool,
     /// The pot before it, counts, and the host's time from its commit to
     /// its zero, s.
     pub start: f64,
@@ -323,6 +325,7 @@ pub fn segments(shots: &[Shot]) -> Vec<Segment<'_>> {
         .map(|s| Segment {
             seg: s.n as u32,
             cmd_duty_q15: s.duty_q15,
+            polarity: s.polarity,
             rows: &s.rows,
         })
         .collect()
@@ -827,6 +830,7 @@ async fn take_set<P: Pipe>(
                     n: p.n,
                     set,
                     duty_q15: p.duty_q15,
+                    polarity: b.probe.found,
                     start: pos,
                     on_s: d.on_s,
                     rows: d.drive.rows,
