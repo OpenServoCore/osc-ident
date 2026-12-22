@@ -128,11 +128,15 @@ impl Image {
     }
 }
 
-/// The servo's line as the identity block says it.
+/// The servo's line: the identity block, and the rate the bus runs at.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Line {
     pub caps: u32,
     pub baud: BaudRate,
+    /// What `baud_rate_idx` reads. A rescue pulse moves the servo to the
+    /// rescue rate and leaves the register alone (protocol sec 8.1), so the
+    /// two can differ, and TEL streams by the rate on the wire.
+    pub register: BaudRate,
     pub row_bytes_max: u8,
 }
 
@@ -157,8 +161,16 @@ impl Line {
     /// The line streams `layout`, or why not, before anything is written.
     pub fn admit(&self, layout: Layout) -> Result<(), Refused> {
         if self.baud != BAUD {
+            let rescued = if self.baud == BaudRate::RESCUE && self.register != self.baud {
+                format!(
+                    " (the servo's baud_rate_idx says {} kbaud: a bus line held low, as a replug can do, moved it to the rescue rate)",
+                    self.register.as_hz() / 1000
+                )
+            } else {
+                String::new()
+            };
             return Err(Refused(format!(
-                "identification captures on TEL bursts, which a servo streams at {} Mbaud only, and the bus runs at {} kbaud: move the bus to 3M (`osc-bus baud 3000000`), on a short cable with good contacts; that move is volatile, and a run reboots the servo, after which this tool moves it back to 3M",
+                "identification captures on TEL bursts, which a servo streams at {} Mbaud only, and the bus runs at {} kbaud{rescued}: move the bus to 3M (`osc-bus baud 3000000`), on a short cable with good contacts; that move is volatile, and a run reboots the servo, after which this tool moves it back to 3M",
                 BAUD.as_hz() / 1_000_000,
                 self.baud.as_hz() / 1000
             )));
@@ -182,8 +194,8 @@ impl Line {
     }
 }
 
-/// The identity block and the bus rate, read only; the rate stands behind
-/// the servo's layout (`Client::check_layout`).
+/// The identity block and the bus rate, read only; the rate register stands
+/// behind the servo's layout (`Client::check_layout`).
 pub async fn line<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Line, Error> {
     let n = TEL_ROW_BYTES_MAX + 1 - CAPABILITY_FLAGS;
     let raw = c.read(id, CAPABILITY_FLAGS, n).await?;
@@ -200,11 +212,14 @@ pub async fn line<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Line, Error> {
         .await?
         .first()
         .ok_or_else(short)?;
-    let baud =
+    let register =
         BaudRate::from_idx(idx).ok_or(Error::UnexpectedReply("a baud_rate_idx this host knows"))?;
+    let baud = BaudRate::from_hz(c.info().bps)
+        .ok_or(Error::UnexpectedReply("a bus rate this host knows"))?;
     Ok(Line {
         caps,
         baud,
+        register,
         row_bytes_max: at(TEL_ROW_BYTES_MAX).ok_or_else(short)?,
     })
 }
@@ -462,6 +477,8 @@ mod tests {
     use super::*;
     use crate::capture::rows::telemetry as t;
     use crate::capture::rows::{RowFields, csv_header, csv_rows};
+    use futures_lite::future::block_on;
+    use osc_client::fake::FakePipe;
     use osc_protocol::tel::stream_head;
     use osc_servo_abi::table::TABLE_BYTES;
 
@@ -491,6 +508,31 @@ mod tests {
             row.extend(&table[c.addr as usize..(c.addr + c.len) as usize]);
         }
         row
+    }
+
+    /// A rescue pulse leaves baud_rate_idx at 3M on a bus that runs at
+    /// 500k, where an arm streams nothing: the line is the wire's rate, and
+    /// it is refused with the register named.
+    #[test]
+    fn a_rescued_servo_is_refused_by_the_rate_on_the_wire() {
+        let mut pipe = FakePipe::new(BaudRate::B3000000, &[1]);
+        pipe.seed_calibrated(0);
+        let mut c = block_on(Client::connect(pipe)).expect("connect");
+        let id = Id::new(1);
+        let at_3m = block_on(line(&mut c, id)).expect("line");
+        assert_eq!((at_3m.baud, at_3m.register), (BAUD, BAUD));
+        at_3m.admit(Layout::Raw).expect("3M streams");
+
+        block_on(c.rescue()).expect("rescue");
+        let rescued = block_on(line(&mut c, id)).expect("line");
+        assert_eq!((rescued.baud, rescued.register), (BaudRate::RESCUE, BAUD));
+        let why = rescued.admit(Layout::Raw).expect_err("refused").to_string();
+        assert!(why.contains("the bus runs at 500 kbaud"), "{why}");
+        assert!(why.contains("baud_rate_idx says 3000 kbaud"), "{why}");
+
+        block_on(c.set_baud(&[id], BAUD)).expect("baud");
+        let back = block_on(line(&mut c, id)).expect("line");
+        back.admit(Layout::Raw).expect("3M streams again");
     }
 
     /// One parsed CSV line: seg, commanded duty, and the row.
