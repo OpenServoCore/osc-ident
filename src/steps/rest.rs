@@ -1377,6 +1377,7 @@ mod tests {
             line: Line {
                 caps: 0,
                 baud: osc_client::BaudRate::B3000000,
+                register: osc_client::BaudRate::B3000000,
                 row_bytes_max: 32,
             },
             sense: sense(),
