@@ -72,7 +72,7 @@ pub const RESULT: &str = "results/spins.json";
 /// The window step's result, read when the run holds one.
 pub const WINDOW_RESULT: &str = "results/window.json";
 pub const METHOD: &str = "free-spins-and-coasts";
-pub const REVISION: u32 = 3;
+pub const REVISION: u32 = 4;
 const Q15: f64 = 32768.0;
 const PRICE_WORDS: &str = "the probe's pricing R (planning grade)";
 
@@ -1998,7 +1998,7 @@ fn result_json(
                             "bound_speed_cps": w.bound_speed, "bound_coast_counts": w.bound_coast, "travel_bound_counts": w.travel_bound()},
                 "on_s": s.on_s,
                 "end_counts": r.end, "travel_counts": r.travel, "drive_travel_counts": r.drive_travel,
-                "pot_speed_cps": r.speed_cps, "t90_s": r.t90_s, "coast_counts": r.coast_counts, "coast_s": r.coast_s,
+                "pot_speed_cps": r.speed_cps, "cut_speed_cps": r.cut_cps, "t90_s": r.t90_s, "coast_counts": r.coast_counts, "coast_s": r.coast_s,
                 "captures": [s.drive_k + 1, s.coast_k + 1],
             })
         })
@@ -3156,6 +3156,7 @@ mod tests {
                 drive_travel: x,
                 travel: x + coast,
                 speed_cps: g * v_cut,
+                cut_cps: g * v_cut,
                 t90_s: Some(tau * 10f64.ln()),
                 cut_pos: end - w.dir as f64 * coast,
                 coast_counts: coast,

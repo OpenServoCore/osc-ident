@@ -20,7 +20,7 @@
 //! bound_speed = SPEED_GAIN x max(the nameplate's speed at the level's
 //!               volts, each speed measured this run scaled by volts)
 //! bound_coast = COAST_GAIN x each coast measured this run scaled by
-//!               (bound_speed / its spin's speed)^2, the largest
+//!               (bound_speed / its speed at the cut)^2, the largest
 //! ```
 //!
 //! A higher level in direction d is bounded by the lower levels' spins in
@@ -39,7 +39,7 @@
 //! bound_speed = SPEED_GAIN x max(the line at this level,
 //!                                the level below's fastest x the ratio)
 //! bound_coast = COAST_GAIN x each coast of the level just below scaled
-//!               by (bound_speed / its spin's speed)^2, the largest
+//!               by (bound_speed / its speed at the cut)^2, the largest
 //! ```
 //!
 //! The servo's own speed replaces the nameplate's there because the
@@ -109,6 +109,8 @@ pub const SETTLE_MAX_S: f64 = 2.0;
 /// The slope windows a rise is read through: 5 ms every 1 ms at 20 kHz.
 pub const SLOPE_ROWS: usize = 100;
 pub const SLOPE_STEP_ROWS: usize = 20;
+/// The last part of a drive, s, the speed at the cut is read from.
+pub const CUT_S: f64 = 0.02;
 
 /// The two stops, raw counts.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -190,6 +192,8 @@ pub struct Seen {
     pub dir: i8,
     /// The steady speed by the pot, counts/s.
     pub speed_cps: f64,
+    /// The speed its coast began at, counts/s.
+    pub cut_cps: f64,
     /// The coast's travel, counts.
     pub coast_counts: f64,
 }
@@ -342,7 +346,7 @@ impl Planner {
         self.seen
             .iter()
             .map(|s| {
-                let k = bound_speed / s.speed_cps;
+                let k = bound_speed / s.cut_cps;
                 COAST_GAIN * s.coast_counts.max(0.0) * k * k
             })
             .fold(0.0, f64::max)
@@ -400,7 +404,7 @@ impl Planner {
         let bc = them
             .iter()
             .map(|s| {
-                let k = bs / s.speed_cps;
+                let k = bs / s.cut_cps;
                 COAST_GAIN * s.coast_counts.max(0.0) * k * k
             })
             .fold(0.0, f64::max);
@@ -470,6 +474,9 @@ pub struct SpinRead {
     pub travel: f64,
     /// The pot's slope over the last third of the drive's rows.
     pub speed_cps: f64,
+    /// The pot's slope over the drive's last [`CUT_S`]: a tight spot on the
+    /// way slows the third before it and not the coast.
+    pub cut_cps: f64,
     /// From the first driven row to the first 5 ms slope at
     /// [`RISE_SHARE`] of the steady speed.
     pub t90_s: Option<f64>,
@@ -486,6 +493,7 @@ impl SpinRead {
             level,
             dir,
             speed_cps: self.speed_cps,
+            cut_cps: self.cut_cps,
             coast_counts: self.coast_counts,
         }
     }
@@ -522,6 +530,11 @@ pub fn read_spin(
         return None;
     }
     let speed_cps = d * slope(&pts[pts.len() - pts.len() / 3..])?;
+    let tail = ((CUT_S * fs) as usize).min(pts.len());
+    let cut_cps = slope(&pts[pts.len() - tail..])
+        .map(|v| d * v)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(speed_cps);
     let t90_s = (0..)
         .map(|k| k * SLOPE_STEP_ROWS)
         .take_while(|a| a + SLOPE_ROWS <= pts.len())
@@ -549,6 +562,7 @@ pub fn read_spin(
         drive_travel: d * (last - first),
         travel: d * (end - start),
         speed_cps,
+        cut_cps,
         t90_s,
         cut_pos,
         coast_counts: d * (end - cut_pos),
@@ -894,6 +908,7 @@ mod tests {
             level,
             dir,
             speed_cps: speed,
+            cut_cps: speed,
             coast_counts: coast,
         }
     }
@@ -1068,6 +1083,44 @@ mod tests {
         (drive, coast, end)
     }
 
+    /// A spin that a tight spot slowed on its last third and that was back
+    /// at its speed when it was cut: its coast is that speed's, so it bounds
+    /// the next level as a spin with no tight spot does.
+    #[test]
+    fn a_tight_spot_on_the_way_does_not_stretch_the_next_coast() {
+        let (fs, v, decel) = (20_000.0, 3000.0, 60_000.0);
+        let spin = |slow: std::ops::Range<f64>| {
+            let mut x = 400.0;
+            let n = (0.3 * fs) as u64;
+            let mut drive = Vec::new();
+            for k in 0..n {
+                drive.push(row(k, x, 720));
+                let t = k as f64 / fs;
+                x += if slow.contains(&t) { 0.35 * v } else { v } / fs;
+            }
+            let coast: Vec<TelFrame> = (0..4000u64)
+                .map(|k| {
+                    let s = (k as f64 / fs).min(v / decel);
+                    row(n + k, x + v * s - 0.5 * decel * s * s, 0)
+                })
+                .collect();
+            let end = (x + v * v / (2.0 * decel)).round();
+            read_spin(1, 400.0, &drive, &coast, end, 3.0, fs).expect("reads")
+        };
+        let bound = |r: SpinRead| {
+            let mut p = Planner::new(TRAVEL, RATED);
+            p.feed(r.seen(0.25, 1));
+            // the level's fastest is another spin's
+            p.feed(seen(0.25, 1, v, 1.0));
+            p.bounds(0.5, 1).1
+        };
+        let (free, slowed) = (spin(1.0..1.0), spin(0.2..0.27));
+        assert!(slowed.speed_cps < 0.8 * v, "{slowed:?}");
+        assert!((slowed.cut_cps / v - 1.0).abs() < 0.02, "{slowed:?}");
+        let (a, b) = (bound(free), bound(slowed));
+        assert!((b / a - 1.0).abs() < 0.05, "free {a:.0}, slowed {b:.0}");
+    }
+
     #[test]
     fn a_spin_is_read_by_its_pot() {
         let (d, c, end) = spin_rows(332.0, 3000.0, 0.02, 0.3, 30_000.0, 1.0);
@@ -1098,6 +1151,7 @@ mod tests {
             drive_travel: 1500.0,
             travel: 1668.0,
             speed_cps: 0.9 * w.bound_speed,
+            cut_cps: 0.9 * w.bound_speed,
             t90_s: Some(0.05),
             cut_pos: 1850.0,
             coast_counts: 150.0,
